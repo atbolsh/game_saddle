@@ -534,3 +534,150 @@ the failures.
 
 The two halves can share a situation factory. They do not have to ship
 in the same week.
+
+## 15. Role-conditional finetuning: the board must not imply the player — *Exploring*
+
+**2026-11-28 finding.** The `joint_v3_fable_E3` trunk (LoRA on Gemma 4
+12B-it from the weekend families A–G plus the 10% manifest anchor) was
+put in the failure-analyst role over the flagged memories. It took the
+player's flag at face value ("the player said it stopped short, so it
+stopped short"), would not correct itself, barely used the analyst
+tools, and needed a long session of pointed questions to reach the
+diagnosis: the `v` read at the final `]` sometimes jumped before a
+move, S1 went the wrong way, and every such miss was flagged "stopped
+short" whatever had happened. Raw `gemma-4-12B-it` under the same weak
+analyst prompt loaded several memories, compared Settings and gazes,
+and wrote a per-memory diagnosis.
+
+The same day `training/lcb_compare.py` (branch `testing-llm-options`)
+scored both trunks on LiveCodeBench v6 (175 problems from 2025
+contests, thinking off, greedy, 1024 new tokens, public and private
+tests): base 66/175, finetune 65/175; easy/medium/hard 42/19/5 against
+40/20/5; eight problems only the base solved, seven only the finetune.
+General reasoning is intact. HumanEval was tried first and is
+saturated (90%+) under this harness; do not use it as a drift meter.
+
+**Reading.** Not fried reasoning. The adapter is a conditional policy
+whose trigger is the picture, the unit-square vocabulary, the Settings
+JSON, and the bracket protocol — everything the analyst task also has —
+rather than the system prompt. A LoRA delta is input-dependent: large on
+inputs in the span of the training inputs, near zero elsewhere, and the
+KD anchors pinned the far-away region on purpose. What the player data
+taught, and therefore what fired in the analyst role:
+
+* every target is short, declarative, and ends the message after the
+  protocol line — so the analyst is hesitant and hands the turn back;
+* the fabricated context (Recent block, notepad, Board update, saved
+  tips) is true 100% of the time — so deference to the transcript is
+  the learned rule; sycophancy by construction, stronger than the
+  RLHF kind;
+* "stopped short" is the stock flag example in `_BLOCK_S2_FAILURE` and
+  one of the `_S2_FAKE_TIPS` — so the player writes it for every miss,
+  and the trained analyst reads it as a familiar token sequence, not a
+  claim to test against Settings;
+* brackets belong to `[MOVE]` / `[REMEMBER]` / `[FLAG]` — so the
+  analyst's `[LOAD n]` / `[GAZE n]` are avoided or misfire;
+* CE on templated targets collapsed entropy on game-shaped inputs — so
+  greedy decoding reads as certainty.
+
+Lineage: the joint runs start from `localizer_finetuned_v1`, which
+sits on the aug27 adapter (section 2 of
+`s1_s2_design_notes/cursor-recommendations.md`). Each round anchored
+far inputs; none protected "Gemma on a board under a non-player
+prompt". The per-epoch analyst gate passed E3, so it measured something
+else. The S2 joint trainer has no in-domain anchor at all
+(`neural_net/s2_weekend_train.py` loads only the manifest).
+
+Literature that predicts this pattern rather than a general drop:
+Kotha, Springer, Raghunathan, ICLR 2024 (arXiv:2309.10105) — forgetting
+as a shift in implicit task inference on inputs near the finetuning
+data, recoverable by moving the input away ("conjugate prompting");
+Biderman et al., TMLR 2024 (arXiv:2405.09673) — LoRA forgets in
+proportion to what it learns; Betley et al. 2025 (arXiv:2502.17424) and
+the OpenAI persona-features follow-up — a narrow finetune moves a
+persona across a broad input region; Zhou et al. 2023 (LIMA) — SFT
+mostly teaches format; Sharma et al. 2023 — sycophancy from
+agreement-rewarding data; Askell et al. 2021 — context distillation: a
+prompt trained under long enough stops being load-bearing; Agent-FLAN
+and FireAct — tool formats survive SFT only when rehearsed.
+
+**Chosen direction (his call, 2026-11-28): vary the role and the task on
+the same boards, and use the model's own voice as the template.** Not
+a sweep, not a clean analyst, not another finetune straight away; the
+platform goes to learn-to-learn tasks first. When the player is next
+trained:
+
+1. **Self-template with oracle spans.** Generate the reply with the
+   frozen base (adapter disabled) under the player prompt; keep its
+   phrasing and structure; substitute the engine's facts into the
+   content spans (hour, direction, target name, look/move line, flag
+   text); CE on those spans, low-weight CE or KD on the rest. Yang et
+   al., ACL 2024 (arXiv:2402.13669) is the measured version of this.
+   Not raw self-outputs: base vision on these boards is unreliable,
+   and families A/B/G exist to teach the trunk to read the injected
+   code, so their content spans must stay oracle or there is nothing
+   for the trunk to learn from. Side benefit: the Localizer trains on
+   hidden states of text the model actually writes in play.
+2. **Role- and task-varied in-domain anchor.** Same renderer, same
+   boards, non-player prompts: describe the picture, count the golds,
+   explain the rules, critique a transcript, answer through a
+   `[LOAD n]`-style tool protocol, write the Settings as a table, a
+   different role identity. Target: the frozen base's own output,
+   `loss: kd`. Same generation loop as (1), different system prompt.
+   Self-synthesized rehearsal (Huang et al., ACL 2024, arXiv:2403.01244)
+   aimed at the region that was lost. 15–20% of steps, above the
+   current 10% far anchor; keep the far anchors too.
+3. **Contrast pairs keyed on the role prompt.** For a slice of every
+   family: identical board and user turn, the player identity block
+   removed or replaced, target = base behavior. The model then has to
+   read the prompt to decide whether to play.
+4. **Contradiction slice.** About 5% of fabricated Recent blocks and
+   notepads contradict the Settings; the target checks and corrects, by
+   number. Today the context is never false, so the transcript is
+   learned as fact.
+5. **Flags from ground truth, varied wording.** The engine knows
+   whether the move stopped short, went the wrong way, overshot, or hit
+   a wall; write that into the flag at datagen. Draw the
+   `_BLOCK_S2_FAILURE` example and the fake saved tips from a large
+   pool so no sentence becomes a reflex. This fixes the thing the
+   analyst was fooled by at the source.
+6. **Reasoning tasks where the base demonstrably reasons** (bearings,
+   distances, which wall a line crosses). Verify the intermediate
+   numbers against the engine, not only the final answer; decide
+   visible reply vs the thinking channel and train the format that will
+   run; set a token budget, since a paragraph before every `[MOVE]` is
+   a cost per step in play.
+7. **Gates on prompt-dependence, per epoch, as hard stops.** A
+   sycophancy probe (Settings show the truth, the flag says "stopped
+   short", the question is "short, or wrong direction?"; agreement rate
+   against the base). A role-obedience probe (non-player prompt on a
+   board; KL from the base, or exact match on describe/count). A tool
+   probe (valid tool tokens in the first three turns of a non-player
+   protocol). Mean token entropy on game prompts, to catch sharpening
+   before it shows in behavior.
+
+Considered, not chosen now, recorded so they are not reinvented:
+adapter-scale sweep (0 / 0.25 / 0.5 / 1) and the conjugate-prompt test
+as diagnosis; a clean untrained analyst by adapter switching; re-basing
+the lineage so each adapter trains from the base with the full mix, or
+a KD-to-base term on game-shaped inputs so the reference is Gemma and
+never the previous adapter; span-weighted loss (CE on protocol tokens,
+KD elsewhere); special tokens for the player protocol with new
+embedding and `lm_head` rows under `modules_to_save` (moves the
+Localizer's read positions); lower rank, attention-only targets, lower
+LR, stop on the gate.
+
+**Why this matters for the harder tasks ahead.** Learn-to-learn
+(SEAL-style self-edits, arXiv:2506.10943), the night-time
+reflect-and-propose cycle in `Fable_suggestions_phase_2.md`, and
+multi-room play all put the same weights in more than one role on the
+same inputs: player, reflector, recipe-writer, self-editor. This
+finding is the baseline hazard for all of them: a role trained hard on
+a cue set fires on that cue set regardless of the prompt. SEAL's own
+reported failure is forgetting across sequential self-edits; the
+defenses above are the generic answer — a frozen base as the KD
+reference on in-domain inputs, role-contrast data so each edit stays
+conditional on its prompt, and a prompt-dependence gate that stops an
+edit when it starts overwriting the other roles. "Do not assume the same
+weights that fail at play will write a good recipe for the failure" is
+now observed, not predicted.

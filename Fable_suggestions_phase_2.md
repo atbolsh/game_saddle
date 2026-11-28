@@ -116,6 +116,18 @@ network. A self-contained reflect-and-propose loop is harder than
 these papers’ setup. Do not assume the same weights that fail at play
 will write a good recipe for the failure.
 
+**Observed 2026-11-28.** The `joint_v3_fable_E3` trunk in the
+failure-analyst role believed the player's own flag ("it said it
+stopped short, so it stopped short"), would not correct itself, and
+barely used the tools; raw Gemma 4 12B under the same prompt loaded
+memories, compared Settings and gazes, and diagnosed. General
+reasoning was unchanged (LiveCodeBench v6, thinking off: 65 against 66
+of 175). The player persona is keyed on the board, not on the prompt.
+Before a reflect-and-propose loop runs on shared weights, the player
+finetune has to be made role-conditional — varied roles and tasks on
+the same boards, targets in the model's own voice, a prompt-dependence
+gate. `FUTURE_GOALS.md` goal 15.
+
 Distilled pitfalls:
 
 1. **Verify the recipe reproduces the failure before spending GPU.**

@@ -22,6 +22,17 @@ preserve, arithmetic-specific data is the committed compensation for
 analyst drift (the analyst's job is mostly small trigonometry and clock
 arithmetic — see [TRAINING_GAME_TRACES.md](TRAINING_GAME_TRACES.md), item 3).
 
+**2026-11-28 addendum — a sixth item.** The five above are inputs far
+from the game, and the manifest protects exactly those: on LiveCodeBench
+v6 with thinking off, `joint_v3_fable_E3` scored 65/175 against the
+base's 66/175. What the manifest does not protect is **behavior on
+in-domain inputs when the prompt asks for a different role**: the same
+trunk in the failure-analyst role believed the player's own flag and
+avoided the tools, while raw Gemma did the task. The adapter is keyed
+on the board, not on the prompt. Remedy: an in-domain, role-varied KD
+anchor on the same boards plus self-templated player targets —
+[FUTURE_GOALS.md](../FUTURE_GOALS.md) goal 15.
+
 ## Replay mixing
 
 Every training iteration mixes replay `DataSource`s alongside the game-trace
@@ -103,6 +114,16 @@ check), or KD memory pressure that `micro_batch_cap` can't tame (the
 stage-10 note in [TO_TEST.md](TO_TEST.md) — long-target sources like
 openthoughts already run capped).
 
+**Self-template variant (planned, goal 15).** The same generation pass
+on the *game* boards: the frozen base under the player prompt, then the
+engine's facts substituted into the content spans (hour, direction,
+target name, look/move line, flag text) before CE. Targets in the
+model's own voice, content from the oracle. The families that teach the
+trunk to read the coordinate code keep oracle content spans; the prose
+around them may be self-templated. A second pass with non-player
+prompts on the same boards, trained with KD to the base, is the
+in-domain anchor the joint run has been missing.
+
 ### The analyst KD anchor (implemented — in-domain replay)
 
 The manifest sets anchor *generic* chat/reasoning/vision behavior, but the
@@ -149,6 +170,11 @@ Design decisions, recorded:
 - **Player/analyst separation stays structural:** `analyst_traces.jsonl`
   and `traces.jsonl` are never read by the same source, and the datagen
   leak tripwire continues to guard player records only.
+- **Scope (2026-11-28):** this anchor covers the *grading* analyst's
+  contexts from `run_weekend` datagen. The S2 joint trainer
+  (`neural_net/s2_weekend_train.py`) loads only the manifest (family
+  F, 10%) and has no in-domain anchor; the failure-analyst role has
+  never had one. That is the gap goal 15 closes.
 
 ### Download strategy and disk
 

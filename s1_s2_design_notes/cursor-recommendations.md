@@ -169,6 +169,20 @@ keeps the bake-off reasoning, drops the `[ANALYST]` tic and the
 trained up/down swap, and the same system prompt puts `OBS:` back
 immediately.
 
+**2026-11-28 addendum.** The surface tics did wear away; a deeper
+scar did not, and it is not in the table above. `joint_v3_fable_E3`
+(the joint-run lineage, through `localizer_finetuned_v1` on this
+section's aug27 trunk) keeps base-level general reasoning —
+LiveCodeBench v6, thinking off: 65/175 against 66/175 for the base —
+but behaves as the player on any board-shaped input regardless of the
+system prompt. In the failure-analyst role it believed the player's
+flag, would not correct itself, and did not use the tools; raw Gemma
+did the task under the same prompt. The picture selects the policy,
+not the prompt. The next player finetune has to make the prompt
+load-bearing: role- and task-varied data on the same boards, targets
+in the model's own voice with oracle content spans, and a per-epoch
+prompt-dependence gate. Plan and literature: `FUTURE_GOALS.md` goal 15.
+
 ## 3. How to emit `s`, `v`, `v_bar`
 
 Add a second linear head on the same vector that feeds `lm_head` (the
