@@ -2182,6 +2182,17 @@ def t1_pure() -> str:
     from agent import modes
     from agent.memory import ANALYST_TAG, tag_analyst_text, untag_analyst_text
 
+    import asyncio as _asyncio
+
+    async def _off_loop_ping() -> str:
+        return "pong"
+
+    async def _off_loop_from_running() -> str:
+        return modes._run_off_caller_loop(_off_loop_ping)
+
+    assert _asyncio.run(_off_loop_from_running()) == "pong"
+    assert modes._run_off_caller_loop(_off_loop_ping) == "pong"
+
     import re as _re
     cat_re = _re.compile(r"^core_(player|analyst|s2|fa)_(\d{3})_[a-z0-9_]+$")
     seen_cats: set[str] = set()
@@ -2289,9 +2300,101 @@ def t1_pure() -> str:
         "notebooks/testing_learn_to_look.ipynb",
         "agent/analyst.py",
         "notebooks/analyst.ipynb",
+        "notebooks/testing_llm_sense_of_direction.ipynb",
+        "neural_net/direction_probe.py",
     ):
         _text = (_root / _rel).read_text()
         assert "SYSTEM_PROMPT_S2" not in _text, _rel
+    _inkling = (_root / "agent" / "inkling.py").read_text()
+    _analyst_py = (_root / "agent" / "analyst.py").read_text()
+    _analyst_nb = (_root / "notebooks" / "analyst.ipynb").read_text()
+    for _needle in (
+        "thinkingmachines/Inkling-2-Mini",
+        "Qwen/Qwen3.8-27B",
+        "google/gemma-4-12B-it",
+        "google/gemma-4-31B-it",
+        "gpt-6-astra",
+        "claude-fable-5-1",
+    ):
+        assert _needle in _inkling, _needle
+        assert _needle in _analyst_nb, _needle
+    assert "get_model(self.cfg)" not in _analyst_py
+    assert "def reset_to_pre_analyst" in _analyst_py
+    assert "load_analyst_model" in _analyst_py
+    assert "def load_menu_choice" in _analyst_py
+    assert "def analyst_menu_options" in _inkling
+    assert "analyst_menu_options" in _analyst_nb
+    assert "load_menu_choice" in _analyst_nb
+    assert "Reset to pre-analyst" in _analyst_nb
+    assert "load_gemma_dir" not in _analyst_nb
+    import os as _os
+    import tempfile
+    from neural_net.weight_catalog import list_analyst_models
+    with tempfile.TemporaryDirectory() as _tmp:
+        _w = _Path(_tmp)
+        _full = _w / "full" / "save_a"
+        (_full / "gemma").mkdir(parents=True)
+        (_full / "gemma" / "gemma_meta.json").write_text("{}")
+        (_full / "gemma" / "adapter_config.json").write_text("{}")
+        (_full / "s1.pt").write_text("x")
+        _adapter = _w / "gemma-4-12b" / "epoch1"
+        _adapter.mkdir(parents=True)
+        (_adapter / "adapter_config.json").write_text("{}")
+        _anchor = _w / "s2" / "anchor"
+        _anchor.mkdir(parents=True)
+        (_anchor / "adapter_config.json").write_text("{}")
+        _both = _w / "runs" / "both"
+        (_both / "gemma").mkdir(parents=True)
+        (_both / "adapter_config.json").write_text("{}")
+        (_both / "gemma" / "gemma_meta.json").write_text("{}")
+        _os.utime(_adapter / "adapter_config.json", (2_000_000_000, 2_000_000_000))
+        _os.utime(_full / "gemma" / "gemma_meta.json", (1_500_000_000, 1_500_000_000))
+        _os.utime(_both / "gemma" / "gemma_meta.json", (1_000_000_000, 1_000_000_000))
+        _found = list_analyst_models(_w)
+        assert [row[0] for row in _found] == [
+            "gemma-4-12b/epoch1",
+            "full/save_a",
+            "runs/both",
+        ], _found
+        assert _found[0][1] == _adapter
+        assert _found[1][1] == _full / "gemma"
+        assert _found[2][1] == _both / "gemma"
+    _loop_py = (_root / "neural_net" / "loop.py").read_text()
+    _direction = (_root / "neural_net" / "direction_probe.py").read_text()
+    _direction_nb = json.loads(
+        (
+            _root / "notebooks" / "testing_llm_sense_of_direction.ipynb"
+        ).read_text()
+    )
+    _direction_src = "".join(
+        "".join(cell.get("source", [])) for cell in _direction_nb["cells"]
+    )
+    assert "def generate_s2_reply" in _loop_py
+    assert "generate_s2_reply" in _direction
+    assert "S1S2" not in _direction
+    assert "run_s1" not in _direction
+    assert "S1S2" not in _direction_src
+    assert "direction_menu_options" in _direction_src
+    assert 'value="inkling-2-mini"' in _direction_src
+    assert (
+        'DIRECTION_KEYS = ("inkling-2-mini", "gemma-4-31b", "gemma-4-12b")'
+        in _direction
+    )
+    from neural_net.direction_probe import direction_menu_options
+    with tempfile.TemporaryDirectory() as _dir_tmp:
+        _dw = _Path(_dir_tmp)
+        _save = _dw / "full" / "joint"
+        (_save / "gemma").mkdir(parents=True)
+        (_save / "s1.pt").write_text("x")
+        (_save / "localizer.pt").write_text("x")
+        (_save / "coord_embed.pt").write_text("x")
+        (_save / "train_meta.json").write_text("{}")
+        _menu = direction_menu_options(_dw)
+        assert [row[1] for row in _menu[:3]] == [
+            "inkling-2-mini", "gemma-4-31b", "gemma-4-12b",
+        ], _menu
+        assert _menu[3][0] == "full/joint"
+        assert _menu[3][1] == "full:" + str(_save)
     assert _unexpected_core_tip_categories(
         "core_player_",
         {"core_player_010_x"},
@@ -2511,6 +2614,126 @@ def t1_pure() -> str:
         assert "object" in str(exc), exc
     checks += 1
 
+    import base64
+    import pickle
+    import zlib
+
+    from training.lcb_compare import (
+        choose_problems,
+        decode_tests,
+        extract_program,
+        first_ls_name,
+        grade_solution,
+        select_full_save,
+        stdout_match,
+    )
+    _he_rows = [{"task_id": f"HumanEval/{i}"} for i in range(10)]
+    _he_first, _he_first_sel = choose_problems(
+        _he_rows, limit=3, random_n=None, seed=None,
+    )
+    assert [row["task_id"] for row in _he_first] == [
+        "HumanEval/0", "HumanEval/1", "HumanEval/2",
+    ]
+    assert _he_first_sel["mode"] == "first" and _he_first_sel["seed"] is None
+    _he_a, _he_a_sel = choose_problems(
+        _he_rows, limit=None, random_n=4, seed=1,
+    )
+    _he_a2, _ = choose_problems(_he_rows, limit=None, random_n=4, seed=1)
+    _he_b, _he_b_sel = choose_problems(
+        _he_rows, limit=None, random_n=4, seed=None,
+    )
+    assert [row["task_id"] for row in _he_a] == [
+        row["task_id"] for row in _he_a2
+    ]
+    assert _he_a_sel["seed"] == 1 and _he_b_sel["seed"] == 0
+    assert len(_he_a) == 4 and len({row["task_id"] for row in _he_a}) == 4
+    assert [row["task_id"] for row in _he_a] != [
+        "HumanEval/0", "HumanEval/1", "HumanEval/2", "HumanEval/3",
+    ]
+    assert [row["task_id"] for row in _he_a] != [
+        row["task_id"] for row in _he_b
+    ]
+    try:
+        choose_problems(_he_rows, limit=2, random_n=2, seed=None)
+        raise AssertionError("limit and random together did not raise")
+    except ValueError as exc:
+        assert "not both" in str(exc), exc
+    try:
+        choose_problems(_he_rows, limit=None, random_n=None, seed=3)
+        raise AssertionError("seed without random did not raise")
+    except ValueError as exc:
+        assert "--seed" in str(exc), exc
+    assert extract_program(
+        "```python\ndef add(a, b):\n    return a + b\n```"
+    ) == "def add(a, b):\n    return a + b"
+    assert stdout_match("3\n", "3")
+    assert stdout_match("1.0 2\n", "1 2")
+    assert not stdout_match("4\n", "3")
+    _he_packed = base64.b64encode(zlib.compress(pickle.dumps(json.dumps([
+        {"input": "1\n", "output": "2", "testtype": "stdin"},
+    ])))).decode()
+    assert decode_tests(_he_packed, "t", "private")[0]["output"] == "2"
+    _he_stdin = [{"input": "2\n", "output": "3", "testtype": "stdin"}]
+    _he_ok, _he_reason = grade_solution(
+        "print(int(input()) + 1)\n", _he_stdin, None, 5.0,
+    )
+    assert _he_ok, _he_reason
+    _he_bad, _he_bad_reason = grade_solution(
+        "print(0)\n", _he_stdin, None, 5.0,
+    )
+    assert not _he_bad and "wrong answer" in _he_bad_reason, _he_bad_reason
+    _he_fn = [{
+        "input": "[1, 2]\n3",
+        "output": "6",
+        "testtype": "functional",
+    }]
+    _he_ok, _he_reason = grade_solution(
+        "class Solution:\n"
+        "    def add(self, nums, extra):\n"
+        "        return sum(nums) + extra\n",
+        _he_fn, "add", 5.0,
+    )
+    assert _he_ok, _he_reason
+    _he_bad, _he_bad_reason = grade_solution(
+        "class Solution:\n"
+        "    def add(self, nums, extra):\n"
+        "        return 0\n",
+        _he_fn, "add", 5.0,
+    )
+    assert not _he_bad and "wrong answer" in _he_bad_reason, _he_bad_reason
+    _he_ok, _he_reason = grade_solution(
+        "def pair(a):\n    return (a, a)\n",
+        [{"input": "1", "output": "[1, 1]", "testtype": "functional"}],
+        "pair", 5.0,
+    )
+    assert _he_ok, _he_reason
+    _he_hung, _he_hung_reason = grade_solution(
+        "import time\ntime.sleep(30)\n", _he_stdin, None, 0.4,
+    )
+    assert not _he_hung and _he_hung_reason == "timeout", _he_hung_reason
+    with tempfile.TemporaryDirectory() as _he_tmp:
+        _he_root = _Path(_he_tmp)
+        (_he_root / "m_later" / "gemma").mkdir(parents=True)
+        (_he_root / "m_later" / "gemma" / "gemma_meta.json").write_text("{}")
+        (_he_root / "a_first" / "gemma").mkdir(parents=True)
+        (_he_root / "a_first" / "gemma" / "gemma_meta.json").write_text("{}")
+        (_he_root / "0_note.txt").write_text("x")
+        assert first_ls_name(_he_root) == "0_note.txt"
+        try:
+            select_full_save(_he_root, None)
+            raise AssertionError("a leading file was accepted as a full save")
+        except RuntimeError as exc:
+            assert "not a directory" in str(exc), exc
+        (_he_root / "0_note.txt").unlink()
+        assert select_full_save(_he_root, None) == _he_root / "a_first"
+        assert select_full_save(_he_root, "m_later") == _he_root / "m_later"
+    _he_src = (_root / "training" / "lcb_compare.py").read_text()
+    assert "enable_thinking=False" in _he_src
+    assert "do_sample=False" in _he_src
+    assert "localizer" not in _he_src.split("def _load_finetune")[1].split("def _unload")[0]
+    assert "S1S2" not in _he_src
+    checks += 1
+
     return (
         f"{checks} unit groups passed (ratings, rewards, noise, tripwire, "
         "source, batching, scrambler, questions, stack-eq, vram-split, "
@@ -2518,7 +2741,7 @@ def t1_pure() -> str:
         "multi-gold datagen flag, openings, end-game parse, prompt "
         "composition, openings backfill, leak scrubber, core-tip seed, "
         "step estimate, cosine floor, nams retrieval off, "
-        "openings reconcile)"
+        "openings reconcile, lcb v6 compare)"
     )
 
 
