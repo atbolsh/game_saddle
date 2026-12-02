@@ -282,6 +282,8 @@ _S2_MOVE_LINES = (
 
 S2_MOVE_TOKEN = "[MOVE]"
 S2_MOVE_RE = re.compile(r"\[MOVE\]\s*\Z")
+S2_MARK_TOKEN = "[MARK]"
+S2_MARK_RE = re.compile(r"\[MARK\]\s*\Z")
 S2_END_TOKEN = _TOK_END_GAME
 S2_END_RE = re.compile(r"\[END_GAME\]\s*\Z")
 S2_SEALED_NOTE = "none -- room is sealed and empty"
@@ -302,6 +304,11 @@ def s2_move_reply(line: str) -> str:
 def ends_with_move(text: str) -> bool:
     """True when ``text`` ends with ``[MOVE]``, ignoring trailing space."""
     return S2_MOVE_RE.search(text) is not None
+
+
+def ends_with_mark(text: str) -> bool:
+    """True when ``text`` ends with ``[MARK]``, ignoring trailing space."""
+    return S2_MARK_RE.search(text) is not None
 
 
 def ends_with_end_game(text: str) -> bool:

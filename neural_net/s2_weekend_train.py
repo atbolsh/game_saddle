@@ -64,6 +64,7 @@ from neural_net.s2 import (
     _hidden_size,
     assert_readout_blob,
     decode_step,
+    load_localizer_state,
     prefill_step,
     write_gemma_meta,
     write_readout,
@@ -291,7 +292,9 @@ class WeekendTrainer(Trainer):
         )
         if kept != KEPT_LAYER:
             raise RuntimeError(f"localizer kept_layer {kept} != {KEPT_LAYER}")
-        localizer.load_state_dict(blob["state_dict"])
+        load_localizer_state(
+            localizer, blob["state_dict"], path=str(self.start_dir / "localizer.pt"),
+        )
         localizer.to(device=self.device, dtype=torch.float32)
         for param in localizer.parameters():
             param.requires_grad_(True)

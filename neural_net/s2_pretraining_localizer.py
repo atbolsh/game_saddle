@@ -699,7 +699,11 @@ class Trainer:
                 f"snapshot hidden_size {blob['hidden_size']} != model {self.hidden}"
             )
         assert self.localizer is not None and self.coord_embed is not None
-        self.localizer.load_state_dict(blob["state_dict"])
+        from neural_net.s2 import load_localizer_state
+
+        load_localizer_state(
+            self.localizer, blob["state_dict"], path=str(path / "localizer.pt"),
+        )
         self.coord_embed.load(path / "coord_embed.pt")
         self.coord_embed.enabled = False
         return meta

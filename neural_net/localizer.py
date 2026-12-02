@@ -15,6 +15,7 @@ rule "the shallowest layer that reaches the text-only floor". Change
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 import torch
@@ -29,6 +30,10 @@ LOCALIZER_DIM = 512
 LOCALIZER_REFINE_LAYERS = 2
 LOCALIZER_HEADS = 8
 LOCALIZER_MLP_DIM = 2048
+V_STD_HIDDEN_DIM = 256
+DEFAULT_V_STD = 0.05
+MIN_V_STD = 1e-3
+MAX_V_STD = 0.5
 GRID_SIDE = 16
 GRID_CELLS = GRID_SIDE * GRID_SIDE
 NO_IMAGE_COORD = 0.5
@@ -71,7 +76,10 @@ class Localizer(nn.Module):
 
     ``s`` and ``v`` each attend the same keys. The point is the
     attention-weighted cell centre plus a zero-initialised offset, so
-    step 0 is exactly the softmax expectation.
+    step 0 is exactly the softmax expectation. A dedicated MLP
+    (``v_std_head``) reads the full normalized layer-24 query plus the
+    ``v``-head attended visual vector and predicts an isotropic Gaussian
+    standard deviation for ``v`` (initialised to ``DEFAULT_V_STD``).
     """
 
     def __init__(
@@ -81,6 +89,7 @@ class Localizer(nn.Module):
         refine_layers: int = LOCALIZER_REFINE_LAYERS,
         heads: int = LOCALIZER_HEADS,
         mlp_dim: int = LOCALIZER_MLP_DIM,
+        v_std_hidden_dim: int = V_STD_HIDDEN_DIM,
     ) -> None:
         super().__init__()
         self.hidden_size = int(hidden_size)
@@ -88,6 +97,7 @@ class Localizer(nn.Module):
         self.refine_layers = int(refine_layers)
         self.heads = int(heads)
         self.mlp_dim = int(mlp_dim)
+        self.v_std_hidden_dim = int(v_std_hidden_dim)
         self.in_norm = nn.LayerNorm(self.hidden_size)
         self.in_proj = nn.Linear(self.hidden_size + 2, self.dim)
         layer = nn.TransformerEncoderLayer(
@@ -107,19 +117,31 @@ class Localizer(nn.Module):
         for linear in self.offset:
             nn.init.zeros_(linear.weight)
             nn.init.zeros_(linear.bias)
+        self.v_std_head = nn.Sequential(
+            nn.Linear(self.hidden_size + self.dim, self.v_std_hidden_dim),
+            nn.SiLU(),
+            nn.Linear(self.v_std_hidden_dim, 1),
+        )
+        final_std = self.v_std_head[-1]
+        assert isinstance(final_std, nn.Linear)
+        nn.init.zeros_(final_std.weight)
+        nn.init.constant_(final_std.bias, math.log(DEFAULT_V_STD))
         n_params = sum(p.numel() for p in self.parameters())
         logger.info(
-            "Localizer hidden=%d dim=%d refine=%d heads=%d params=%d",
-            self.hidden_size, self.dim, self.refine_layers, self.heads, n_params,
+            "Localizer hidden=%d dim=%d refine=%d heads=%d v_std_hidden=%d params=%d",
+            self.hidden_size, self.dim, self.refine_layers, self.heads,
+            self.v_std_hidden_dim, n_params,
         )
 
-    def forward(
+    def forward_dist(
         self, grid: torch.Tensor, query: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """``grid [B, 256, H]``, ``query [B, Q, H]`` -> coords, cell logits.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``grid [B, 256, H]``, ``query [B, Q, H]`` -> coords, cell logits, v_std.
 
-        Returns ``coords [B, Q, 4]`` and ``cell_logits [B, Q, 2, 256]``,
-        both fp32. Column order is ``COORD_ORDER`` (``s``, then ``v``).
+        Returns ``coords [B, Q, 4]``, ``cell_logits [B, Q, 2, 256]``, and
+        ``v_std [B, Q, 1]``, all fp32. Column order of ``coords`` is
+        ``COORD_ORDER`` (``s``, then ``v``). ``v_std`` is clamped to
+        ``[MIN_V_STD, MAX_V_STD]``.
         """
         if grid.shape[1] != GRID_CELLS:
             raise ValueError(
@@ -139,7 +161,8 @@ class Localizer(nn.Module):
             (g, centers.expand(g.shape[0], -1, -1)), dim=-1,
         )
         keys = self.refine(self.in_proj(g))
-        q = self.q_proj(self.q_norm(query.float()))
+        q_normed = self.q_norm(query.float())
+        q = self.q_proj(q_normed)
         q = q.view(q.shape[0], q.shape[1], N_COORD_HEADS, self.dim)
         scale = self.dim ** 0.5
         cell_logits = torch.einsum("bqhd,bkd->bqhk", q, keys) / scale
@@ -156,7 +179,94 @@ class Localizer(nn.Module):
                 expect[..., head, :] + self.offset[head](attended[..., head, :])
             )
         coords = torch.cat(points, dim=-1)
+        std_in = torch.cat((q_normed, attended[..., 1, :]), dim=-1)
+        log_std = self.v_std_head(std_in).clamp(
+            min=math.log(MIN_V_STD), max=math.log(MAX_V_STD),
+        )
+        v_std = torch.exp(log_std)
+        return coords, cell_logits, v_std
+
+    def forward(
+        self, grid: torch.Tensor, query: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``grid [B, 256, H]``, ``query [B, Q, H]`` -> coords, cell logits.
+
+        Returns ``coords [B, Q, 4]`` and ``cell_logits [B, Q, 2, 256]``,
+        both fp32. Column order is ``COORD_ORDER`` (``s``, then ``v``).
+        """
+        coords, cell_logits, _v_std = self.forward_dist(grid, query)
         return coords, cell_logits
+
+
+def v_log_prob(
+    v_sample: torch.Tensor,
+    v_mean: torch.Tensor,
+    v_std: torch.Tensor,
+) -> torch.Tensor:
+    """Exact 2D Gaussian log-density of ``v_sample`` under ``N(v_mean, v_std^2 I)``.
+
+    ``v_sample`` and ``v_mean`` are ``[..., 2]``. ``v_std`` is ``[..., 1]``
+    (isotropic), ``[..., 2]``, or ``[...]``. Includes the ``-log(v_std)``
+    normalizing term so gradients wrt ``v_std`` are exact.
+    """
+    if v_sample.shape[-1] != 2 or v_mean.shape[-1] != 2:
+        raise ValueError(
+            f"v_log_prob expects [..., 2] points, got "
+            f"{tuple(v_sample.shape)} and {tuple(v_mean.shape)}"
+        )
+    sigma = v_std.to(device=v_mean.device, dtype=torch.float32)
+    if sigma.dim() == v_mean.dim() - 1:
+        sigma = sigma.unsqueeze(-1)
+    if sigma.shape[-1] not in (1, 2):
+        raise ValueError(f"v_std last dim must be 1 or 2, got {tuple(sigma.shape)}")
+    if not bool((sigma > 0).all()):
+        raise ValueError("v_std must be strictly positive")
+    diff = (v_sample.to(device=v_mean.device, dtype=torch.float32) - v_mean.float()) / sigma
+    per_dim = -0.5 * (diff * diff) - torch.log(sigma) - 0.5 * math.log(2.0 * math.pi)
+    return per_dim.sum(dim=-1)
+
+
+def sample_v(
+    coords_mean: torch.Tensor,
+    v_std: torch.Tensor,
+    *,
+    generator: torch.Generator | None = None,
+    std_override: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample ``v`` from ``N(mu_v, sigma^2 I)`` clamped to ``[0, 1]^2``.
+
+    ``s`` (columns 0:2) stays deterministic. Returns ``(coords_sampled, log_prob)``
+    with shapes matching ``coords_mean`` and ``coords_mean[..., 0]``.
+    """
+    if coords_mean.shape[-1] != 2 * N_COORD_HEADS:
+        raise ValueError(
+            f"sample_v expects {2 * N_COORD_HEADS} columns (s, v), "
+            f"got {coords_mean.shape[-1]}"
+        )
+    s_mean = coords_mean[..., 0:2].float()
+    v_mean = coords_mean[..., 2:4].float()
+    if std_override is not None:
+        val = float(std_override)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"std_override must be finite and > 0, got {std_override!r}")
+        sigma = torch.full(
+            (*v_mean.shape[:-1], 1), val,
+            device=v_mean.device, dtype=torch.float32,
+        )
+    else:
+        sigma = v_std.to(device=v_mean.device, dtype=torch.float32)
+        if sigma.dim() == v_mean.dim() - 1:
+            sigma = sigma.unsqueeze(-1)
+        if sigma.shape[-1] not in (1, 2):
+            raise ValueError(f"v_std last dim must be 1 or 2, got {tuple(sigma.shape)}")
+        if not bool((sigma > 0).all()):
+            raise ValueError("v_std must be strictly positive")
+    noise = torch.randn(
+        v_mean.shape, device=v_mean.device, dtype=torch.float32, generator=generator,
+    )
+    v_drawn = (v_mean + sigma * noise).clamp(0.0, 1.0)
+    log_prob = v_log_prob(v_drawn, v_mean, sigma)
+    return torch.cat((s_mean, v_drawn), dim=-1), log_prob
 
 
 def no_image_coords(batch: int, n_query: int, device: torch.device) -> torch.Tensor:
@@ -164,6 +274,14 @@ def no_image_coords(batch: int, n_query: int, device: torch.device) -> torch.Ten
     return torch.full(
         (batch, n_query, 2 * N_COORD_HEADS),
         NO_IMAGE_COORD, dtype=torch.float32, device=device,
+    )
+
+
+def no_image_v_std(batch: int, n_query: int, device: torch.device) -> torch.Tensor:
+    """``[batch, n_query, 1]`` filled with ``DEFAULT_V_STD``."""
+    return torch.full(
+        (batch, n_query, 1),
+        DEFAULT_V_STD, dtype=torch.float32, device=device,
     )
 
 

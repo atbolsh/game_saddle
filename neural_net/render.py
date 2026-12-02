@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import os
+from typing import Sequence
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
@@ -21,6 +22,10 @@ import pygame
 
 from game.discreteEngine import discreteGame
 
+#: Bright vivid blue for ``[MARK]`` overlays — distinct from black walls,
+#: white floor, green agent, red eye, and yellow gold.
+MARK_COLOR: tuple[int, int, int] = (0, 128, 255)
+
 
 def export_surface(surface: pygame.Surface) -> np.ndarray:
     """HxWx3 uint8 RGB, y-up, from an unflipped pygame surface."""
@@ -28,10 +33,58 @@ def export_surface(surface: pygame.Surface) -> np.ndarray:
     return np.transpose(raw[:, ::-1, :], (1, 0, 2))
 
 
-def canonical_frame(game: discreteGame) -> np.ndarray:
-    """One full engine draw, then :func:`export_surface`."""
+def draw_mark(
+    frame: np.ndarray,
+    mark: Sequence[float],
+    gold_r: float,
+    color: tuple[int, int, int] = MARK_COLOR,
+) -> np.ndarray:
+    """Return a copy of ``frame`` (HxWx3 uint8, y-up) with a filled circle at ``mark``.
+
+    ``mark`` is ``(x, y)`` in unit-square world coordinates (``y = 1`` at
+    the top). Radius matches a gold piece (``gold_r * min(H, W)``, at least
+    1 pixel so the dot stays visible on small boards). Does not mutate
+    ``frame`` or touch ``discreteGame`` / ``WallCache``.
+    """
+    if frame.ndim != 3 or frame.shape[2] != 3:
+        raise ValueError(f"draw_mark expects HxWx3 RGB frame, got {frame.shape}")
+    if len(mark) != 2:
+        raise ValueError(f"mark must have 2 coordinates, got {len(mark)}")
+    mx = float(mark[0])
+    my = float(mark[1])
+    if not (math.isfinite(mx) and math.isfinite(my)):
+        raise ValueError(f"mark coordinates must be finite, got {mark!r}")
+    radius_norm = float(gold_r)
+    if not math.isfinite(radius_norm) or radius_norm <= 0.0:
+        raise ValueError(f"gold_r must be finite and > 0, got {gold_r!r}")
+    out = np.array(frame, copy=True)
+    h, w = int(out.shape[0]), int(out.shape[1])
+    cx = mx * w
+    cy = (1.0 - my) * h
+    radius = max(1.0, radius_norm * min(h, w))
+    r0 = max(0, int(math.floor(cy - radius - 1.0)))
+    r1 = min(h, int(math.ceil(cy + radius + 1.0)))
+    c0 = max(0, int(math.floor(cx - radius - 1.0)))
+    c1 = min(w, int(math.ceil(cx + radius + 1.0)))
+    if r0 < r1 and c0 < c1:
+        yy = np.arange(r0, r1, dtype=np.float32)[:, None] + 0.5
+        xx = np.arange(c0, c1, dtype=np.float32)[None, :] + 0.5
+        inside = (xx - cx) ** 2 + (yy - cy) ** 2 <= radius * radius
+        out[r0:r1, c0:c1][inside] = color
+    return out
+
+
+def canonical_frame(
+    game: discreteGame,
+    *,
+    mark: Sequence[float] | None = None,
+) -> np.ndarray:
+    """One full engine draw, then :func:`export_surface`, plus optional mark."""
     game.draw()
-    return export_surface(game.windowSurface)
+    frame = export_surface(game.windowSurface)
+    if mark is not None:
+        frame = draw_mark(frame, mark, float(game.settings.gold_r))
+    return frame
 
 
 class WallCache:

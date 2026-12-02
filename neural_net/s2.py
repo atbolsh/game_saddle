@@ -31,6 +31,7 @@ A sep24 snapshot that only has ``coord_head.pt`` is rejected by name.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -41,13 +42,18 @@ from agent.model import VLModel, spec_for
 from neural_net.coord_embed import CoordEmbedder
 from neural_net.localizer import (
     COORD_ORDER,
+    DEFAULT_V_STD,
     KEPT_LAYER,
     LayerTap,
     Localizer,
     gather_grid,
     grid_positions,
     no_image_coords,
+    no_image_v_std,
+    sample_v as sample_v_coords,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _wants_cache_position(model: nn.Module) -> bool:
@@ -118,25 +124,42 @@ def _cached_forward(model: nn.Module, inputs: dict[str, Any]) -> tuple[torch.Ten
     return logits, past
 
 
-def prefill_step(
+def _readout_coords(
+    localizer: Localizer,
+    grid: torch.Tensor,
+    query: torch.Tensor,
+    *,
+    sample_v: bool = False,
+    std_override: float | None = None,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run ``localizer.forward_dist`` under inference_mode; optionally sample ``v``."""
+    with torch.inference_mode():
+        coords_mean, _cell_logits, v_std_full = localizer.forward_dist(grid, query)
+        coords = coords_mean[:, 0, :]
+        v_std = v_std_full[:, 0, :]
+        if sample_v:
+            coords, _log_prob = sample_v_coords(
+                coords,
+                v_std,
+                generator=generator,
+                std_override=std_override,
+            )
+    return coords, v_std
+
+
+def _prefill_step_with_std(
     model: nn.Module,
     tap: LayerTap,
     localizer: Localizer,
     embedder: CoordEmbedder,
     inputs: dict[str, Any],
     prompt_codes: tuple[torch.Tensor, torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor | None]:
-    """Cached prefill. Returns logits ``[B, V]``, coords ``[B, 4]``, past, grid.
-
-    ``grid`` is ``[B, 256, H]`` or None when the prompt has no image.
-    The caller keeps the grid and passes it to :func:`decode_step`.
-    ``inputs`` are already on the model device.
-
-    ``prompt_codes`` is ``(coords [B, P, 4], positions [B, P])``: prompt
-    tokens that carry a coordinate code, as a reply token does in decode.
-    Play uses it to replay the gaze stored with recalled replies
-    (:mod:`neural_net.gaze_replay`). None adds nothing.
-    """
+    *,
+    sample_v: bool = False,
+    std_override: float | None = None,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor | None, torch.Tensor]:
     if embedder is None or tap is None or localizer is None:
         raise RuntimeError("prefill_step needs a model, tap, localizer, and embedder")
     inputs = dict(inputs)
@@ -162,18 +185,66 @@ def prefill_step(
     mask_tensor = inputs.get("mm_token_type_ids", inputs.get("token_type_ids"))
     if not has_mask or mask_tensor is None or not bool((mask_tensor != 0).any()):
         coords = no_image_coords(batch, 1, device)[:, 0, :]
-        return logits, coords, past, None
+        v_std = no_image_v_std(batch, 1, device)[:, 0, :]
+        return logits, coords, past, None, v_std
     positions = grid_positions(inputs)
     grid = gather_grid(hidden, positions).to(torch.bfloat16)
     # ``hidden`` was captured inside ``_cached_forward``'s inference_mode.
     # The localizer has to run there too: LayerNorm otherwise tries to
     # save that tensor for backward and raises.
-    with torch.inference_mode():
-        coords = localizer(grid, hidden[:, -1:, :])[0][:, 0, :]
+    coords, v_std = _readout_coords(
+        localizer,
+        grid,
+        hidden[:, -1:, :],
+        sample_v=sample_v,
+        std_override=std_override,
+        generator=generator,
+    )
+    return logits, coords, past, grid, v_std
+
+
+def prefill_step(
+    model: nn.Module,
+    tap: LayerTap,
+    localizer: Localizer,
+    embedder: CoordEmbedder,
+    inputs: dict[str, Any],
+    prompt_codes: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    sample_v: bool = False,
+    std_override: float | None = None,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor | None]:
+    """Cached prefill. Returns logits ``[B, V]``, coords ``[B, 4]``, past, grid.
+
+    ``grid`` is ``[B, 256, H]`` or None when the prompt has no image.
+    The caller keeps the grid and passes it to :func:`decode_step`.
+    ``inputs`` are already on the model device.
+
+    ``prompt_codes`` is ``(coords [B, P, 4], positions [B, P])``: prompt
+    tokens that carry a coordinate code, as a reply token does in decode.
+    Play uses it to replay the gaze stored with recalled replies
+    (:mod:`neural_net.gaze_replay`). None adds nothing.
+
+    ``sample_v`` defaults to False (deterministic mean). When True, ``v``
+    is sampled from the Localizer's Gaussian distribution while ``s``
+    remains deterministic.
+    """
+    logits, coords, past, grid, _v_std = _prefill_step_with_std(
+        model,
+        tap,
+        localizer,
+        embedder,
+        inputs,
+        prompt_codes,
+        sample_v=sample_v,
+        std_override=std_override,
+        generator=generator,
+    )
     return logits, coords, past, grid
 
 
-def decode_step(
+def _decode_step_with_std(
     model: nn.Module,
     tap: LayerTap,
     localizer: Localizer,
@@ -183,14 +254,11 @@ def decode_step(
     past: Any,
     seq_len: int,
     prev_coords: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, Any]:
-    """One cached decode step. Same contract as ``GemmaS2.decode``.
-
-    ``token_ids`` is ``[B]``. ``seq_len`` is how many real tokens are
-    already in the cache. ``prev_coords`` is ``[B, 4]`` (``s``, then
-    ``v``) and is injected on the token just fed. The returned coords
-    are the Localizer output at that token.
-    """
+    *,
+    sample_v: bool = False,
+    std_override: float | None = None,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor]:
     if embedder is None or tap is None or localizer is None:
         raise RuntimeError("decode_step needs a model, tap, localizer, and embedder")
     if token_ids.dim() != 1:
@@ -219,11 +287,57 @@ def decode_step(
         hidden = tap.take()
         if grid is None:
             coords = no_image_coords(batch, 1, device)[:, 0, :]
+            v_std = no_image_v_std(batch, 1, device)[:, 0, :]
         else:
-            with torch.inference_mode():
-                coords = localizer(grid, hidden)[0][:, 0, :]
+            coords, v_std = _readout_coords(
+                localizer,
+                grid,
+                hidden,
+                sample_v=sample_v,
+                std_override=std_override,
+                generator=generator,
+            )
     finally:
         embedder.clear_pending()
+    return logits, coords, past_out, v_std
+
+
+def decode_step(
+    model: nn.Module,
+    tap: LayerTap,
+    localizer: Localizer,
+    embedder: CoordEmbedder,
+    grid: torch.Tensor | None,
+    token_ids: torch.Tensor,
+    past: Any,
+    seq_len: int,
+    prev_coords: torch.Tensor | None = None,
+    *,
+    sample_v: bool = False,
+    std_override: float | None = None,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, Any]:
+    """One cached decode step. Same contract as ``GemmaS2.decode``.
+
+    ``token_ids`` is ``[B]``. ``seq_len`` is how many real tokens are
+    already in the cache. ``prev_coords`` is ``[B, 4]`` (``s``, then
+    ``v``) and is injected on the token just fed. The returned coords
+    are the Localizer output at that token.
+    """
+    logits, coords, past_out, _v_std = _decode_step_with_std(
+        model,
+        tap,
+        localizer,
+        embedder,
+        grid,
+        token_ids,
+        past,
+        seq_len,
+        prev_coords,
+        sample_v=sample_v,
+        std_override=std_override,
+        generator=generator,
+    )
     return logits, coords, past_out
 
 
@@ -255,12 +369,50 @@ def write_readout(
             "refine_layers": localizer.refine_layers,
             "heads": localizer.heads,
             "mlp_dim": localizer.mlp_dim,
+            "v_std_hidden_dim": localizer.v_std_hidden_dim,
+            "v_std_init": DEFAULT_V_STD,
             "hidden_size": localizer.hidden_size,
             "coord_order": list(COORD_ORDER),
         },
         path / "localizer.pt",
     )
     coord_embed.save(path / "coord_embed.pt")
+
+
+def load_localizer_state(
+    localizer: Localizer,
+    state_dict: dict[str, Any],
+    *,
+    path: str,
+) -> None:
+    """Load ``state_dict`` into ``localizer``, allowing legacy pre-std checkpoints.
+
+    Strict except when the *only* missing keys are the full ``v_std_head.*``
+    group from a pre-distribution ``localizer.pt``, in which case a WARNING is
+    logged and the head keeps its ``DEFAULT_V_STD`` initialization. Any
+    unexpected key or any other missing key raises.
+    """
+    std_keys = {
+        key for key in localizer.state_dict() if key.startswith("v_std_head.")
+    }
+    result = localizer.load_state_dict(state_dict, strict=False)
+    if result.unexpected_keys:
+        raise RuntimeError(
+            f"{path} has unexpected localizer keys: "
+            f"{sorted(result.unexpected_keys)}"
+        )
+    missing = set(result.missing_keys)
+    if not missing:
+        return
+    if missing == std_keys:
+        logger.warning(
+            "legacy localizer %s has no v_std_head; keeping default std=%.4f",
+            path, DEFAULT_V_STD,
+        )
+        return
+    raise RuntimeError(
+        f"{path} is missing localizer keys: {sorted(missing)}"
+    )
 
 
 def assert_readout_blob(blob: dict, localizer: Localizer, *, path: str) -> int:
@@ -282,6 +434,13 @@ def assert_readout_blob(blob: dict, localizer: Localizer, *, path: str) -> int:
             raise RuntimeError(
                 f"localizer {key} is {got}, this build has {want}"
             )
+    if "v_std_hidden_dim" in blob:
+        got = int(blob["v_std_hidden_dim"])
+        want = int(localizer.v_std_hidden_dim)
+        if got != want:
+            raise RuntimeError(
+                f"localizer v_std_hidden_dim is {got}, this build has {want}"
+            )
     return int(blob["kept_layer"])
 
 
@@ -293,10 +452,16 @@ class GemmaS2:
         model_key: str = "gemma-4-12b",
         checkpoint: str | None = None,
         kept_layer: int = KEPT_LAYER,
+        *,
+        sample_v: bool = False,
+        v_std_override: float | None = None,
     ) -> None:
         self.model_key = model_key
         self.vl = VLModel(spec_for(model_key), checkpoint=checkpoint)
         self.kept_layer = int(kept_layer)
+        self.sample_v = bool(sample_v)
+        self.v_std_override = v_std_override
+        self.last_v_std: torch.Tensor | None = None
         self.localizer: Localizer | None = None
         self.coord_embed: CoordEmbedder | None = None
         self._tap: LayerTap | None = None
@@ -330,18 +495,25 @@ class GemmaS2:
         self.localizer = Localizer(size).to(device=device, dtype=torch.float32)
         self.coord_embed = CoordEmbedder(size).to(device=device, dtype=torch.float32)
         if previous_loc is not None and previous_loc.hidden_size == size:
-            self.localizer.load_state_dict(previous_loc.state_dict())
+            load_localizer_state(
+                self.localizer, previous_loc.state_dict(), path="<in-memory localizer>",
+            )
         if previous_emb is not None and previous_emb.hidden_size == size:
             self.coord_embed.load_state_dict(previous_emb.state_dict())
             self.coord_embed.enabled = previous_emb.enabled
         self._tap = LayerTap(self.vl.model, self.kept_layer)
         self.coord_embed.install(self.vl.model)
         self._grid = None
+        self.last_v_std = None
 
     def prefill(
         self,
         encoded: dict[str, Any],
         prompt_codes: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        sample_v: bool | None = None,
+        std_override: float | None = None,
+        generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Any]:
         """Cached prefill. Returns (logits [B, V], coords [B, 4], past).
 
@@ -350,15 +522,21 @@ class GemmaS2:
         :func:`prefill_step`.
         """
         self._require_loaded()
-        logits, coords, past, grid = prefill_step(
+        use_sample = self.sample_v if sample_v is None else bool(sample_v)
+        use_override = self.v_std_override if std_override is None else std_override
+        logits, coords, past, grid, v_std = _prefill_step_with_std(
             self.vl.model,
             self._tap,
             self.localizer,
             self.coord_embed,
             self.vl._move_inputs_to_model(encoded),
             prompt_codes,
+            sample_v=use_sample,
+            std_override=use_override,
+            generator=generator,
         )
         self._grid = grid
+        self.last_v_std = v_std
         return logits, coords, past
 
     def decode(
@@ -367,6 +545,10 @@ class GemmaS2:
         past: Any,
         seq_len: int,
         prev_coords: torch.Tensor | None = None,
+        *,
+        sample_v: bool | None = None,
+        std_override: float | None = None,
+        generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Any]:
         """One cached decode step.
 
@@ -378,7 +560,9 @@ class GemmaS2:
         at the token just fed.
         """
         self._require_loaded()
-        return decode_step(
+        use_sample = self.sample_v if sample_v is None else bool(sample_v)
+        use_override = self.v_std_override if std_override is None else std_override
+        logits, coords, past_out, v_std = _decode_step_with_std(
             self.vl.model,
             self._tap,
             self.localizer,
@@ -388,7 +572,12 @@ class GemmaS2:
             past,
             seq_len,
             prev_coords,
+            sample_v=use_sample,
+            std_override=use_override,
+            generator=generator,
         )
+        self.last_v_std = v_std
+        return logits, coords, past_out
 
     def _forward(self, inputs: dict[str, Any]) -> tuple[torch.Tensor, Any]:
         return _cached_forward(self.vl.model, inputs)
@@ -499,7 +688,9 @@ class GemmaS2:
         assert_readout_blob(
             blob, self.localizer, path=str(path / "localizer.pt"),
         )
-        self.localizer.load_state_dict(blob["state_dict"])
+        load_localizer_state(
+            self.localizer, blob["state_dict"], path=str(path / "localizer.pt"),
+        )
         self.coord_embed.load(path / "coord_embed.pt")
         device = next(self.vl.model.parameters()).device
         self.localizer.to(device=device, dtype=torch.float32)

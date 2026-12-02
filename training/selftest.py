@@ -2734,6 +2734,189 @@ def t1_pure() -> str:
     assert "S1S2" not in _he_src
     checks += 1
 
+    # ---- sports learning: Localizer Gaussian head, legacy load, draw_mark, [MARK] helpers
+    import math as _math
+    import numpy as _np
+    from PIL import Image as _PILImage
+
+    from agent.modes import CORE_S2_TIPS, S2_MARK_TOKEN, ends_with_mark
+    from neural_net.localizer import (
+        DEFAULT_V_STD,
+        GRID_CELLS,
+        Localizer,
+        sample_v,
+        v_log_prob,
+    )
+    from neural_net.loop import (
+        GenerateResult,
+        _clamp_mark,
+        _combined_continuation_codes,
+        _extend_encoded_with_reply,
+        _new_mark_close,
+        _replace_image,
+        _resolve_move_v,
+    )
+    from neural_net.render import MARK_COLOR, draw_mark
+    from neural_net.s2 import GemmaS2, load_localizer_state
+
+    assert all(S2_MARK_TOKEN not in _tip for _cat, _tip in CORE_S2_TIPS)
+    assert GemmaS2("gemma-4-12b").sample_v is False
+
+    _loc = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    _grid = torch.randn(2, GRID_CELLS, 16)
+    _query = torch.randn(2, 3, 16)
+    _coords2, _logits2 = _loc(_grid, _query)
+    _coords3, _logits3, _vstd = _loc.forward_dist(_grid, _query)
+    assert _coords2.shape == (2, 3, 4) and _logits2.shape == (2, 3, 2, GRID_CELLS)
+    assert torch.allclose(_coords2, _coords3) and torch.allclose(_logits2, _logits3)
+    assert _vstd.shape == (2, 3, 1)
+    assert torch.allclose(
+        _vstd, torch.full_like(_vstd, DEFAULT_V_STD), atol=1e-6,
+    ), _vstd
+
+    _gen = torch.Generator().manual_seed(0)
+    _sampled, _lp = sample_v(_coords3, _vstd, generator=_gen)
+    assert torch.equal(_sampled[..., 0:2], _coords3[..., 0:2])
+    assert not torch.equal(_sampled[..., 2:4], _coords3[..., 2:4])
+    assert float(_sampled[..., 2:4].min()) >= 0.0
+    assert float(_sampled[..., 2:4].max()) <= 1.0
+    assert _lp.shape == (2, 3)
+
+    _m = torch.tensor([[0.4, 0.6]], requires_grad=True)
+    _s = torch.tensor([[0.05]], requires_grad=True)
+    _pt = torch.tensor([[0.45, 0.50]])
+    _got_lp = v_log_prob(_pt, _m, _s)
+    _expected_lp = (
+        -0.5 * (((0.45 - 0.4) / 0.05) ** 2 + ((0.50 - 0.6) / 0.05) ** 2)
+        - 2.0 * _math.log(0.05)
+        - _math.log(2.0 * _math.pi)
+    )
+    assert abs(float(_got_lp.item()) - _expected_lp) < 1e-5, (
+        float(_got_lp.item()), _expected_lp,
+    )
+    (-_got_lp).backward()
+    assert _m.grad is not None and torch.isfinite(_m.grad).all()
+    assert float(_m.grad.abs().sum()) > 0.0
+    assert _s.grad is not None and torch.isfinite(_s.grad).all()
+    assert float(_s.grad.abs().sum()) > 0.0
+
+    # Legacy pre-v_std_head state_dict loads cleanly with default 0.05; bad keys raise
+    _legacy_sd = {
+        k: v.clone()
+        for k, v in _loc.state_dict().items()
+        if not k.startswith("v_std_head.")
+    }
+    _loc2 = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    load_localizer_state(_loc2, _legacy_sd, path="legacy.pt")
+    _c_leg, _l_leg, _std_leg = _loc2.forward_dist(_grid, _query)
+    assert torch.allclose(_c_leg, _coords3, atol=1e-6)
+    assert torch.allclose(
+        _std_leg, torch.full_like(_std_leg, DEFAULT_V_STD), atol=1e-6,
+    )
+    try:
+        load_localizer_state(
+            _loc2, {**_legacy_sd, "bogus.weight": torch.zeros(1)}, path="bad.pt",
+        )
+        raise AssertionError("unexpected localizer key did not raise")
+    except RuntimeError as exc:
+        assert "unexpected" in str(exc), exc
+    _partial_sd = dict(_loc.state_dict())
+    del _partial_sd["v_std_head.2.bias"]
+    try:
+        load_localizer_state(_loc2, _partial_sd, path="partial.pt")
+        raise AssertionError("partial v_std_head did not raise")
+    except RuntimeError as exc:
+        assert "missing" in str(exc), exc
+
+    # Blue dot rendering (y-up, gold radius, non-mutating)
+    _blank = _np.full((128, 128, 3), 255, dtype=_np.uint8)
+    _marked = draw_mark(_blank, (0.25, 0.75), gold_r=1.0 / 16)
+    assert int(_blank.min()) == 255
+    assert tuple(int(v) for v in _marked[32, 32]) == MARK_COLOR
+    assert tuple(int(v) for v in _marked[110, 110]) == (255, 255, 255)
+    _top = draw_mark(_blank, (0.5, 0.9), gold_r=1.0 / 16)
+    assert tuple(int(v) for v in _top[12, 64]) == MARK_COLOR
+    assert tuple(int(v) for v in _top[115, 64]) == (255, 255, 255)
+
+    # [MARK] parsing, duplicate-whitespace guard, image replacement, continuation codes
+    assert ends_with_mark("Aiming here\n[MARK]")
+    assert ends_with_mark("Aiming here\n[MARK]  \n")
+    assert not ends_with_mark("Aiming here [MARK] done")
+    _hit1, _end1 = _new_mark_close("Look [MARK]", 0)
+    assert _hit1 and _end1 == len("Look [MARK]")
+    _hit_ws, _end_ws = _new_mark_close("Look [MARK]\n  ", _end1)
+    assert not _hit_ws and _end_ws == _end1
+    _hit2, _end2 = _new_mark_close("Look [MARK]\nAgain [MARK]", _end_ws)
+    assert _hit2 and _end2 > _end1
+
+    _pil = _PILImage.fromarray(_marked, mode="RGB")
+    _orig_msgs = [
+        {"role": "system", "content": "sys"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "mark gold"},
+                {"type": "image", "path": "/tmp/old.png"},
+            ],
+        },
+    ]
+    _rep_msgs = _replace_image(_orig_msgs, _pil)
+    assert _orig_msgs[1]["content"][1].get("path") == "/tmp/old.png"
+    _img_parts = [p for p in _rep_msgs[1]["content"] if p.get("type") == "image"]
+    assert len(_img_parts) == 1 and _img_parts[0].get("image") is _pil
+    assert "path" not in _img_parts[0]
+
+    _enc = {
+        "input_ids": torch.tensor([[10, 11, 12, 13]]),
+        "attention_mask": torch.tensor([[1, 1, 1, 1]]),
+        "mm_token_type_ids": torch.tensor([[0, 1, 1, 0]]),
+    }
+    _ext = _extend_encoded_with_reply(_enc, [20, 21])
+    assert _ext["input_ids"].tolist() == [[10, 11, 12, 13, 20, 21]]
+    assert _ext["attention_mask"].tolist() == [[1, 1, 1, 1, 1, 1]]
+    assert _ext["mm_token_type_ids"].tolist() == [[0, 1, 1, 0, 0, 0]]
+    _cont_codes = _combined_continuation_codes(
+        ([1], [[0.1, 0.2, 0.3, 0.4]]),
+        4,
+        [0.5, 0.5, 0.6, 0.7],
+        [
+            {"s": [0.5, 0.5], "v": [0.8, 0.9]},
+            {"s": [0.5, 0.5], "v": [0.2, 0.3]},
+        ],
+        torch.device("cpu"),
+    )
+    assert _cont_codes is not None
+    _cc, _cp = _cont_codes
+    assert _cp.tolist() == [[1, 4, 5]]
+    assert torch.allclose(_cc[0, 1], torch.tensor([0.5, 0.5, 0.6, 0.7]))
+    assert torch.allclose(_cc[0, 2], torch.tensor([0.5, 0.5, 0.8, 0.9]))
+
+    # Mark v-override, clamping, persistence vs clear-on-move
+    assert _clamp_mark([-0.2, 1.3]) == [0.0, 1.0]
+    assert _resolve_move_v(None, [0.2, 0.3]) == [0.2, 0.3]
+    assert _resolve_move_v([0.7, 0.8], [0.2, 0.3]) == [0.7, 0.8]
+    _res_persisted = GenerateResult(
+        text="Marked [MARK]", n_tokens=2, n_s1_steps=0, log_path="x",
+        moved=False, ended=False, v=None, move=None,
+        mark=[0.7, 0.8], marks=[[0.4, 0.4], [0.7, 0.8]], final_v=[0.2, 0.3],
+    )
+    assert _res_persisted.effective_v == [0.7, 0.8]
+    _res_moved = GenerateResult(
+        text="Go [MOVE]", n_tokens=2, n_s1_steps=5, log_path="x",
+        moved=True, ended=False, v=[0.7, 0.8], move=None,
+        mark=None, marks=[], final_v=[0.2, 0.3],
+    )
+    assert _res_moved.effective_v == [0.7, 0.8] and _res_moved.mark is None
+    _play_src = (_root / "notebooks" / "play.ipynb").read_text()
+    assert "session.render_frame()" in _play_src
+    checks += 1
+
     return (
         f"{checks} unit groups passed (ratings, rewards, noise, tripwire, "
         "source, batching, scrambler, questions, stack-eq, vram-split, "
@@ -2741,7 +2924,7 @@ def t1_pure() -> str:
         "multi-gold datagen flag, openings, end-game parse, prompt "
         "composition, openings backfill, leak scrubber, core-tip seed, "
         "step estimate, cosine floor, nams retrieval off, "
-        "openings reconcile, lcb v6 compare)"
+        "openings reconcile, lcb v6 compare, sports-learning mark)"
     )
 
 

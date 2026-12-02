@@ -35,7 +35,7 @@ import os
 import random
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
 import numpy as np
@@ -80,7 +80,7 @@ from agent.modes import (
 from game.discreteEngine import discreteGame
 from neural_net.gaze_replay import GazeReplay, resolve_mode
 from neural_net.loop import MoveRecord, S1S2, new_turns_path, replay_frames
-from neural_net.render import canonical_frame
+from neural_net.render import canonical_frame, draw_mark
 
 TokenHook = Callable[[dict[str, Any]], None]
 
@@ -116,6 +116,10 @@ class TurnResult:
     prefill: list[float] | None = None
     # How many prompt tokens carried a gaze replayed from recalled replies.
     n_replayed: int = 0
+    # Active ``[MARK]`` point persisting after this turn (None if cleared by ``[MOVE]``).
+    mark: list[float] | None = None
+    # All ``[MARK]`` points placed during this turn, in order.
+    marks: list[list[float]] = field(default_factory=list)
 
 
 class S2GameSession:
@@ -143,6 +147,7 @@ class S2GameSession:
         self.notes: dict[str, tuple[str, int]] = {}
         self.last_move: dict[str, Any] | None = None
         self.outcome: dict[str, Any] | None = None
+        self.active_mark: list[float] | None = None
         self.round = 0
         self.turns_path = None
         self.session_id = ""
@@ -198,11 +203,20 @@ class S2GameSession:
         self.notes = {}
         self.last_move = None
         self.outcome = None
+        self.active_mark = None
         self._seen: _Seen | None = None
         self.round = 0
         self.session_id = new_session_id()
         self.turns_path = new_turns_path()
         return self.game
+
+    def render_frame(self) -> np.ndarray:
+        """Current board image, with the active ``[MARK]`` dot when set."""
+        if self.game is None:
+            raise RuntimeError("S2GameSession has no game")
+        return np.array(
+            canonical_frame(self.game, mark=self.active_mark), copy=True,
+        )
 
     @property
     def over(self) -> bool:
@@ -245,7 +259,13 @@ class S2GameSession:
         self.round += 1
         before_settings = game_to_settings_dict(self.game)
         board_sealed_empty = sealed_empty(before_settings)
-        frame = np.array(canonical_frame(self.game), copy=True)
+        before_base = np.array(canonical_frame(self.game), copy=True)
+        gold_r = float(self.game.settings.gold_r)
+        frame = (
+            draw_mark(before_base, self.active_mark, gold_r)
+            if self.active_mark is not None
+            else before_base
+        )
         user_text = compose_s2_question(question, self.last_move)
         self.last_move = None
         fd, path = tempfile.mkstemp(suffix=".png")
@@ -284,15 +304,22 @@ class S2GameSession:
                     generated, user_text, board_sealed_empty,
                 ),
                 gaze_replay=GazeReplay(recalled, resolve_mode(self.gaze_replay)),
+                active_mark=self.active_mark,
             )
         finally:
             if os.path.exists(path):
                 os.unlink(path)
+        self.active_mark = None if result.mark is None else list(result.mark)
+        seen_frame = (
+            draw_mark(before_base, result.marks[-1], gold_r)
+            if result.marks
+            else frame
+        )
         notes = [note for _key, note in parse_failure_flags(result.text) if note]
         self._record(
             user_text, result.text, result.gaze,
             failure="\n".join(notes) if notes else None,
-            seen_frame=frame,
+            seen_frame=seen_frame,
             seen_settings=before_settings,
         )
         tips = [line for line in parse_tip_lines(result.text) if line]
@@ -308,11 +335,13 @@ class S2GameSession:
             gold_remaining=gold_remaining(self.game),
             exited=bool(self.game.agent_exited()),
             user_text=user_text,
-            frame=frame,
+            frame=seen_frame,
             ended=bool(result.ended),
             outcome=self.outcome,
             prefill=result.prefill,
             n_replayed=result.n_replayed,
+            mark=None if result.mark is None else list(result.mark),
+            marks=[list(pt) for pt in result.marks],
         )
 
     def _settle(
