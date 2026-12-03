@@ -79,7 +79,13 @@ from agent.modes import (
 )
 from game.discreteEngine import discreteGame
 from neural_net.gaze_replay import GazeReplay, resolve_mode
-from neural_net.loop import MoveRecord, S1S2, new_turns_path, replay_frames
+from neural_net.loop import (
+    MoveRecord,
+    S1S2,
+    format_v_std,
+    new_turns_path,
+    replay_frames,
+)
 from neural_net.render import canonical_frame, draw_mark
 
 TokenHook = Callable[[dict[str, Any]], None]
@@ -120,6 +126,13 @@ class TurnResult:
     mark: list[float] | None = None
     # All ``[MARK]`` points placed during this turn, in order.
     marks: list[list[float]] = field(default_factory=list)
+    # User-only Localizer std metadata (never in ``text`` or NAMS history).
+    sampled_v: bool = True
+    v_std: float | None = None
+    v_std_range: tuple[float, float] | None = None
+    v_std_override: float | None = None
+    token_v_stds: list[float | None] = field(default_factory=list)
+    token_mark_closes: list[bool] = field(default_factory=list)
 
 
 class S2GameSession:
@@ -271,6 +284,8 @@ class S2GameSession:
         fd, path = tempfile.mkstemp(suffix=".png")
         os.close(fd)
         tokens: list[tuple] = []
+        token_v_stds: list[float | None] = []
+        token_mark_closes: list[bool] = []
 
         def _hook(record: dict[str, Any]) -> None:
             item = (
@@ -282,6 +297,9 @@ class S2GameSession:
                 bool(record["end_close"]),
             )
             tokens.append(item)
+            raw_std = record.get("v_std")
+            token_v_stds.append(None if raw_std is None else float(raw_std))
+            token_mark_closes.append(bool(record.get("mark_close", False)))
             if on_token is not None:
                 on_token(record)
 
@@ -310,6 +328,7 @@ class S2GameSession:
             if os.path.exists(path):
                 os.unlink(path)
         self.active_mark = None if result.mark is None else list(result.mark)
+        print(f"turn {self.round}: {format_v_std(result)}")
         seen_frame = (
             draw_mark(before_base, result.marks[-1], gold_r)
             if result.marks
@@ -342,6 +361,12 @@ class S2GameSession:
             n_replayed=result.n_replayed,
             mark=None if result.mark is None else list(result.mark),
             marks=[list(pt) for pt in result.marks],
+            sampled_v=result.sampled_v,
+            v_std=result.v_std,
+            v_std_range=result.v_std_range,
+            v_std_override=result.v_std_override,
+            token_v_stds=token_v_stds,
+            token_mark_closes=token_mark_closes,
         )
 
     def _settle(

@@ -362,6 +362,25 @@ _BLOCK_S2_LOOK_MOVE = (
     "move. [END_GAME] has its own rule below."
 )
 
+_BLOCK_S2_MARK = (
+    "Aiming strategy — [MARK]: before moving, or whenever you want to check "
+    "your aim (or are asked to mark a spot), you may attend to the target and "
+    "write [MARK] on its own line:\n"
+    "\n"
+    "  [MARK]\n"
+    "\n"
+    "[MARK] places a bright blue dot (the size of a gold) at your current v "
+    "and updates the picture in place, then your same message continues right "
+    "after [MARK] so you can see where your aim landed. If the blue dot "
+    "missed your target, adjust your aim and write [MARK] again (the new dot "
+    "replaces the old one). Once the blue dot is on your target, write [MOVE] "
+    "on its own last line: [MOVE] sends your body toward the marked point and "
+    "clears the dot. If you end your reply without [MOVE], the blue dot stays "
+    "on the board for the next turn so you or the user can inspect where it "
+    "landed (for example, left or right of the target). [MARK] is optional; "
+    "without it, [MOVE] aims directly at the [MOVE] token's v as usual."
+)
+
 _BLOCK_S2_MOVE_REPORT = (
     "After you move, the next message begins with a Board update that says "
     "whether that move ate a gold and how many golds remain. Open your "
@@ -442,6 +461,7 @@ CORE_S2_TIPS: list[tuple[str, str]] = [
     ("core_s2_020_world", _BLOCK_S2_WORLD),
     ("core_s2_030_goal", _BLOCK_S2_GOAL),
     ("core_s2_040_look_move", _BLOCK_S2_LOOK_MOVE),
+    ("core_s2_045_mark", _BLOCK_S2_MARK),
     ("core_s2_050_move_report", _BLOCK_S2_MOVE_REPORT),
     ("core_s2_060_failure", _BLOCK_S2_FAILURE),
     ("core_s2_070_tip", _BLOCK_S2_TIP),

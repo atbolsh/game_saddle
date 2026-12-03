@@ -96,6 +96,11 @@ class GenerateResult:
     marks: list[list[float]] = field(default_factory=list)
     # Final token's ``v`` read (fallback for non-move tasks without a mark).
     final_v: list[float] | None = None
+    # User-only Localizer std metadata (never placed in ``text`` or NAMS).
+    sampled_v: bool = True
+    v_std_override: float | None = None
+    v_std: float | None = None
+    v_std_range: tuple[float, float] | None = None
 
     @property
     def effective_v(self) -> list[float] | None:
@@ -642,12 +647,15 @@ class S1S2:
                 row_id=row_ids[row],
             )
 
+        sampled_v = bool(getattr(self.s2, "sample_v", True))
+        v_std_override = getattr(self.s2, "v_std_override", None)
         results: list[GenerateResult] = []
         for row in range(batch):
             text = tokenizer.decode(
                 generated[row], skip_special_tokens=True
             ).strip()
             final_v = list(tokens[row][-1]["v"]) if tokens[row] else None
+            action_v_std, v_std_range = _summarize_v_std(tokens[row])
             result = GenerateResult(
                 text=text,
                 n_tokens=len(generated[row]),
@@ -669,7 +677,12 @@ class S1S2:
                 mark=None if active_mark[row] is None else list(active_mark[row]),
                 marks=[list(pt) for pt in marks[row]],
                 final_v=final_v,
+                sampled_v=sampled_v,
+                v_std_override=v_std_override,
+                v_std=action_v_std,
+                v_std_range=v_std_range,
             )
+            logger.info("S1S2 row=%d %s", row_ids[row], format_v_std(result))
             fields = _turn_fields(describe, row_ids[row], result)
             user_text = (
                 fields["user_text"] if "user_text" in fields else user_texts[row]
@@ -693,6 +706,9 @@ class S1S2:
                     ),
                     mark=result.mark,
                     marks=result.marks,
+                    sampled_v=sampled_v,
+                    v_std=action_v_std,
+                    v_std_range=v_std_range,
                 ),
             )
             results.append(result)
@@ -882,6 +898,9 @@ def turn_record(
     replayed: list[list[float]] | None = None,
     mark: list[float] | None = None,
     marks: list[list[float]] | None = None,
+    sampled_v: bool | None = None,
+    v_std: float | None = None,
+    v_std_range: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """One reply. ``s1`` is null when the reply did not end in ``[MOVE]``.
 
@@ -924,6 +943,10 @@ def turn_record(
     if mark is not None or marks:
         record["mark"] = None if mark is None else list(mark)
         record["marks"] = [] if not marks else [list(pt) for pt in marks]
+    if sampled_v is not None or v_std is not None or v_std_range is not None:
+        record["sampled_v"] = sampled_v
+        record["v_std"] = v_std
+        record["v_std_range"] = None if v_std_range is None else list(v_std_range)
     return record
 
 
@@ -1022,6 +1045,59 @@ def _stack_prompt_codes(
         [row[1] for row in prompt_codes], dtype=torch.float32, device=device,
     )
     return (coords, positions), count
+
+
+def _summarize_v_std(
+    tokens: list[dict[str, Any]],
+) -> tuple[float | None, tuple[float, float] | None]:
+    """Return ``(action_v_std, (min_std, max_std))`` across one reply's tokens.
+
+    The decisive action token is the last ``[MARK]`` token, else the ``[MOVE]``
+    token, else the final token carrying ``v_std``.
+    """
+    vals = [float(t["v_std"]) for t in tokens if t.get("v_std") is not None]
+    if not vals:
+        return None, None
+    v_range = (min(vals), max(vals))
+    action: float | None = None
+    for tok in reversed(tokens):
+        if tok.get("mark_close") and tok.get("v_std") is not None:
+            action = float(tok["v_std"])
+            break
+    if action is None:
+        for tok in reversed(tokens):
+            if tok.get("move_close") and tok.get("v_std") is not None:
+                action = float(tok["v_std"])
+                break
+    if action is None:
+        action = vals[-1]
+    return action, v_range
+
+
+def format_v_std(result: Any) -> str:
+    """User-facing summary of the Localizer std used in a reply.
+
+    Shown only to the user (UI / logs / stdout), never appended to the
+    assistant message or stored in NAMS history.
+    """
+    sampled = bool(getattr(result, "sampled_v", True))
+    action = getattr(result, "v_std", None)
+    span = getattr(result, "v_std_range", None)
+    override = getattr(result, "v_std_override", None)
+    if not sampled:
+        if action is not None:
+            return f"std=off (deterministic; head={float(action):.4f})"
+        return "std=off (deterministic)"
+    mode = f"override={float(override):.4f}" if override is not None else "sampled"
+    if action is None and span is None:
+        return f"std=n/a ({mode})"
+    if span is not None and abs(float(span[1]) - float(span[0])) > 1e-6:
+        lo, hi = float(span[0]), float(span[1])
+        if action is not None:
+            return f"std={lo:.4f}..{hi:.4f}, action={float(action):.4f} ({mode})"
+        return f"std={lo:.4f}..{hi:.4f} ({mode})"
+    val = float(action) if action is not None else float(span[0])
+    return f"std={val:.4f} ({mode})"
 
 
 def _clamp_mark(point: Sequence[float]) -> list[float]:

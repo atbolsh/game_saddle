@@ -2739,7 +2739,12 @@ def t1_pure() -> str:
     import numpy as _np
     from PIL import Image as _PILImage
 
-    from agent.modes import CORE_S2_TIPS, S2_MARK_TOKEN, ends_with_mark
+    from agent.modes import (
+        CORE_S2_TIPS,
+        S2_MARK_TOKEN,
+        _BLOCK_S2_MARK,
+        ends_with_mark,
+    )
     from neural_net.localizer import (
         DEFAULT_V_STD,
         GRID_CELLS,
@@ -2755,12 +2760,19 @@ def t1_pure() -> str:
         _new_mark_close,
         _replace_image,
         _resolve_move_v,
+        _summarize_v_std,
+        format_v_std,
     )
     from neural_net.render import MARK_COLOR, draw_mark
-    from neural_net.s2 import GemmaS2, load_localizer_state
+    from neural_net.s2 import GemmaS2, _readout_coords, load_localizer_state
 
-    assert all(S2_MARK_TOKEN not in _tip for _cat, _tip in CORE_S2_TIPS)
-    assert GemmaS2("gemma-4-12b").sample_v is False
+    _s2_cats = [cat for cat, _tip in CORE_S2_TIPS]
+    assert "core_s2_045_mark" in _s2_cats
+    assert _s2_cats.index("core_s2_040_look_move") < _s2_cats.index("core_s2_045_mark")
+    assert _s2_cats.index("core_s2_045_mark") < _s2_cats.index("core_s2_050_move_report")
+    assert dict(CORE_S2_TIPS)["core_s2_045_mark"] == _BLOCK_S2_MARK
+    assert S2_MARK_TOKEN in _BLOCK_S2_MARK
+    assert GemmaS2("gemma-4-12b").sample_v is True
 
     _loc = Localizer(
         hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
@@ -2911,10 +2923,49 @@ def t1_pure() -> str:
         text="Go [MOVE]", n_tokens=2, n_s1_steps=5, log_path="x",
         moved=True, ended=False, v=[0.7, 0.8], move=None,
         mark=None, marks=[], final_v=[0.2, 0.3],
+        sampled_v=True, v_std=0.05, v_std_range=(0.05, 0.05),
     )
     assert _res_moved.effective_v == [0.7, 0.8] and _res_moved.mark is None
+    assert "std=" not in _res_moved.text
+    assert format_v_std(_res_moved) == "std=0.0500 (sampled)"
+
+    # std_override reporting + _summarize_v_std + user-only format_v_std variants
+    _rc, _rstd = _readout_coords(
+        _loc, _grid[:1], _query[:1, :1, :],
+        sample_v=True, std_override=0.12, generator=torch.Generator().manual_seed(1),
+    )
+    assert _rc.shape == (1, 4) and abs(float(_rstd[0, 0].item()) - 0.12) < 1e-6
+    _act_std, _rng_std = _summarize_v_std([
+        {"v_std": 0.04, "mark_close": False, "move_close": False},
+        {"v_std": 0.09, "mark_close": True, "move_close": False},
+        {"v_std": 0.02, "mark_close": False, "move_close": True},
+    ])
+    assert _act_std == 0.09 and _rng_std == (0.02, 0.09)
+    _res_vary = GenerateResult(
+        text="Done", n_tokens=3, n_s1_steps=0, log_path="x",
+        moved=False, ended=False, v=None, move=None,
+        sampled_v=True, v_std=0.09, v_std_range=(0.02, 0.09),
+    )
+    assert format_v_std(_res_vary) == "std=0.0200..0.0900, action=0.0900 (sampled)"
+    _res_det = GenerateResult(
+        text="Done", n_tokens=1, n_s1_steps=0, log_path="x",
+        moved=False, ended=False, v=None, move=None,
+        sampled_v=False, v_std=0.05, v_std_range=(0.05, 0.05),
+    )
+    assert format_v_std(_res_det) == "std=off (deterministic; head=0.0500)"
+    _res_ovr = GenerateResult(
+        text="Done", n_tokens=1, n_s1_steps=0, log_path="x",
+        moved=False, ended=False, v=None, move=None,
+        sampled_v=True, v_std=0.12, v_std_range=(0.12, 0.12), v_std_override=0.12,
+    )
+    assert format_v_std(_res_ovr) == "std=0.1200 (override=0.1200)"
+    assert "sample_v=False" in (_root / "neural_net" / "s2_weekend_eval.py").read_text()
+    assert "sample_v=False" in (_root / "neural_net" / "s2_weekend_train.py").read_text()
     _play_src = (_root / "notebooks" / "play.ipynb").read_text()
     assert "session.render_frame()" in _play_src
+    assert "format_v_std" in _play_src
+    _ts2_src = (_root / "notebooks" / "testing_s2.ipynb").read_text()
+    assert "format_v_std" in _ts2_src
     checks += 1
 
     return (

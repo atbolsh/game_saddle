@@ -813,6 +813,7 @@ class WeekendTrainer(Trainer):
             _logits, coords, past, grid = prefill_step(
                 self.model, self.tap, self.localizer, self.embedder,
                 self._prefix_batch(full, first),
+                sample_v=False,
             )
             if grid is None:
                 raise RuntimeError("feedback recording found no image tokens")
@@ -825,6 +826,7 @@ class WeekendTrainer(Trainer):
                     self.model, self.tap, self.localizer, self.embedder,
                     grid, ids[first + k].view(1), past, seq_len,
                     prev_coords=coords,
+                    sample_v=False,
                 )
                 seq_len += 1
                 codes.append(coords)

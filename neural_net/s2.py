@@ -129,11 +129,16 @@ def _readout_coords(
     grid: torch.Tensor,
     query: torch.Tensor,
     *,
-    sample_v: bool = False,
+    sample_v: bool = True,
     std_override: float | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run ``localizer.forward_dist`` under inference_mode; optionally sample ``v``."""
+    """Run ``localizer.forward_dist`` under inference_mode; sample ``v`` by default.
+
+    Returns ``(coords [B, 4], effective_v_std [B, 1])``. When ``sample_v`` is
+    True and ``std_override`` is set, ``effective_v_std`` carries that override
+    so downstream user-only logging reports the exact std used.
+    """
     with torch.inference_mode():
         coords_mean, _cell_logits, v_std_full = localizer.forward_dist(grid, query)
         coords = coords_mean[:, 0, :]
@@ -145,6 +150,8 @@ def _readout_coords(
                 generator=generator,
                 std_override=std_override,
             )
+            if std_override is not None:
+                v_std = torch.full_like(v_std, float(std_override))
     return coords, v_std
 
 
@@ -156,7 +163,7 @@ def _prefill_step_with_std(
     inputs: dict[str, Any],
     prompt_codes: tuple[torch.Tensor, torch.Tensor] | None = None,
     *,
-    sample_v: bool = False,
+    sample_v: bool = True,
     std_override: float | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor | None, torch.Tensor]:
@@ -211,7 +218,7 @@ def prefill_step(
     inputs: dict[str, Any],
     prompt_codes: tuple[torch.Tensor, torch.Tensor] | None = None,
     *,
-    sample_v: bool = False,
+    sample_v: bool = True,
     std_override: float | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor | None]:
@@ -226,9 +233,9 @@ def prefill_step(
     Play uses it to replay the gaze stored with recalled replies
     (:mod:`neural_net.gaze_replay`). None adds nothing.
 
-    ``sample_v`` defaults to False (deterministic mean). When True, ``v``
-    is sampled from the Localizer's Gaussian distribution while ``s``
-    remains deterministic.
+    ``sample_v`` defaults to True: ``v`` is sampled from the Localizer's
+    Gaussian distribution while ``s`` stays deterministic. Pass
+    ``sample_v=False`` for deterministic mean ``v``.
     """
     logits, coords, past, grid, _v_std = _prefill_step_with_std(
         model,
@@ -255,7 +262,7 @@ def _decode_step_with_std(
     seq_len: int,
     prev_coords: torch.Tensor | None = None,
     *,
-    sample_v: bool = False,
+    sample_v: bool = True,
     std_override: float | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor]:
@@ -313,7 +320,7 @@ def decode_step(
     seq_len: int,
     prev_coords: torch.Tensor | None = None,
     *,
-    sample_v: bool = False,
+    sample_v: bool = True,
     std_override: float | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, Any]:
@@ -453,7 +460,7 @@ class GemmaS2:
         checkpoint: str | None = None,
         kept_layer: int = KEPT_LAYER,
         *,
-        sample_v: bool = False,
+        sample_v: bool = True,
         v_std_override: float | None = None,
     ) -> None:
         self.model_key = model_key

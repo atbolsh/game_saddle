@@ -491,6 +491,7 @@ def greedy(
     inputs = _encode_prompt(trainer, messages)
     logits, coords, past, grid = prefill_step(
         trainer.model, trainer.tap, trainer.localizer, trainer.embedder, inputs,
+        sample_v=False,
     )
     if grid is None:
         raise RuntimeError("eval prefill found no image tokens")
@@ -516,6 +517,7 @@ def greedy(
             past,
             seq_len,
             prev,
+            sample_v=False,
         )
         seq_len += 1
         if ends_with_move(text) or ends_with_end_game(text) or len(new_ids) >= MAX_NEW_TOKENS:
