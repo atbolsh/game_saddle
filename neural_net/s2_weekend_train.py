@@ -33,8 +33,10 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import json
 import logging
 import math
+import os
 import random
 import shutil
 import signal
@@ -58,6 +60,23 @@ from neural_net.localizer import (
     cell_index,
     gather_grid,
     grid_positions,
+    v_log_prob,
+)
+from neural_net.mark_wall import (
+    DEFAULT_MARK_CLIP_EPS,
+    DEFAULT_MARK_EXPLORE_BETA,
+    DEFAULT_MARK_K,
+    DEFAULT_MARK_KL_STOP,
+    DEFAULT_MARK_MAX_NEW_TOKENS,
+    DEFAULT_MARK_PPO_EPOCHS,
+    DEFAULT_MARK_S_WEIGHT,
+    DEFAULT_MARK_SIGMA_EXPLORE,
+    DEFAULT_MARK_SIGMA_TIGHT,
+    DEFAULT_MARK_TEMPERATURE,
+    DEFAULT_MARK_TIGHT_GAMMA,
+    mark_wall_ppo_step,
+    rollout_mark_wall,
+    waypoint_reward,
 )
 from neural_net.paths import full_weights_dir
 from neural_net.s2 import (
@@ -101,6 +120,8 @@ from neural_net.s2_families import (
     stage_names,
 )
 from neural_net.s2_weekend_eval import (
+    _encode_prompt,
+    build_mark_wall_messages,
     messages_for,
     reasoning_items,
     run_eval,
@@ -223,6 +244,14 @@ class WeekendTrainer(Trainer):
         args.gemma_base = args.start
         super().__init__(args)
         self.mix = parse_mix(args.mix)
+        self.freeze_lora = bool(getattr(args, "freeze_lora", False))
+        if self.freeze_lora and "F" in self.mix:
+            kept = {key: val for key, val in self.mix.items() if key != "F"}
+            if not kept:
+                raise SystemExit("--freeze-lora cannot run with only family F (anchor)")
+            total = sum(kept.values())
+            self.mix = {key: val / total for key, val in kept.items()}
+            logger.info("--freeze-lora dropped LoRA-only family F; mix=%s", self.mix)
         self.localizer: Localizer | None = None
         self.tap: LayerTap | None = None
         self.holdout: list[TrainingExample] = []
@@ -241,6 +270,9 @@ class WeekendTrainer(Trainer):
         self._win_sum: dict[str, float] = {}
         self._win_n: dict[str, int] = {}
         self._grid: torch.Tensor | None = None
+        self._h_attempts = 0
+        self._mark_gen: torch.Generator | None = None
+        self._mark_log_path: Path | None = None
 
     def load(self) -> None:
         random.seed(self.args.seed)
@@ -301,17 +333,30 @@ class WeekendTrainer(Trainer):
         self.localizer = localizer
         self.tap = LayerTap(model, KEPT_LAYER)
         self.model = model
+        if self.freeze_lora:
+            for param in self.model.parameters():
+                param.requires_grad_(False)
         self._load_anchors(cfg)
         self._build_optimizers()
         self.tmp = Path(tempfile.mkdtemp(prefix=f"weekend_{self.label}_"))
-        self.model.train()
+        self._mark_gen = torch.Generator(device=self.device).manual_seed(
+            int(self.args.seed) + 1337,
+        )
+        self._mark_log_path = self.tlog.run_dir / "mark_wall.jsonl"
+        if self.freeze_lora:
+            self.model.eval()
+        else:
+            self.model.train()
         self.localizer.train()
         logger.info(
-            "loaded %s | mix %s | lora lr %.3g localizer lr %.3g | holdout %d anchors %d",
+            "loaded %s | mix %s | freeze_lora=%s lora lr %.3g localizer lr %.3g "
+            "v_std lr %.3g | holdout %d anchors %d",
             self.start_dir,
             " ".join(f"{key}={self.mix[key]:.3f}" for key in self.mix),
-            self.args.lr,
+            self.freeze_lora,
+            0.0 if self.freeze_lora else self.args.lr,
             self.args.localizer_lr,
+            self.args.v_std_lr,
             len(self.holdout),
             len(self.anchors),
         )
@@ -332,7 +377,7 @@ class WeekendTrainer(Trainer):
             self.rng, self.tmp, self.step = old
 
     def prepare_horizon(self) -> None:
-        if self.opt_lora is None or self.opt_loc is None:
+        if self.opt_loc is None or (not self.freeze_lora and self.opt_lora is None):
             raise RuntimeError("prepare_horizon before load")
         rate: float | None
         if int(self.args.cosine_steps) > 0:
@@ -346,39 +391,51 @@ class WeekendTrainer(Trainer):
             self.cosine_steps = max(1, int(round(rate * remaining)))
         self._build_schedulers()
         self._write_start(rate)
+        lora_lr = 0.0 if self.sched_lora is None else float(self.sched_lora.get_last_lr()[0])
+        loc_lrs = self.sched_loc.get_last_lr()
         logger.info(
-            "cosine %d warmup %d | steps/s %s | lr %.3g localizer %.3g",
+            "cosine %d warmup %d | steps/s %s | lr %.3g localizer %.3g v_std %.3g",
             self.cosine_steps,
             int(self.cosine_steps * self.args.warmup_ratio),
             "given" if rate is None else f"{rate:.4f}",
-            float(self.sched_lora.get_last_lr()[0]),
-            float(self.sched_loc.get_last_lr()[0]),
+            lora_lr,
+            float(loc_lrs[0]),
+            float(loc_lrs[1]) if len(loc_lrs) > 1 else float(loc_lrs[0]),
         )
 
     def train(self) -> None:
-        if self.sched_lora is None or self.sched_loc is None:
+        if self.sched_loc is None or (not self.freeze_lora and self.sched_lora is None):
             raise RuntimeError("train before prepare_horizon")
         assert self.model is not None and self.localizer is not None
         assert self.tlog is not None and self.embedder is not None
-        self.model.train()
+        if self.freeze_lora:
+            self.model.eval()
+        else:
+            self.model.train()
         self.localizer.train()
-        self.opt_lora.zero_grad(set_to_none=True)
+        if self.opt_lora is not None:
+            self.opt_lora.zero_grad(set_to_none=True)
         self.opt_loc.zero_grad(set_to_none=True)
         self._next_eval = time.monotonic() + float(self.args.eval_hours) * 3600.0
         while time.monotonic() < self.deadline and not self._stop:
             family = self._pick_family()
-            path: Path | None = None
-            assert self.embedder is not None
-            try:
-                loss, path, parts = self._example_loss(family)
-                loss_value = float(loss.detach())
-                self._finite(loss_value, "loss")
-                loss.backward()
-            finally:
-                self.embedder.clear_pending()
-                if path is not None:
-                    path.unlink(missing_ok=True)
-            self._optimizer_step(family, loss_value, parts)
+            if family == "H":
+                stepped = self._mark_wall_step()
+                if not stepped:
+                    continue
+            else:
+                path: Path | None = None
+                assert self.embedder is not None
+                try:
+                    loss, path, parts = self._example_loss(family)
+                    loss_value = float(loss.detach())
+                    self._finite(loss_value, "loss")
+                    loss.backward()
+                finally:
+                    self.embedder.clear_pending()
+                    if path is not None:
+                        path.unlink(missing_ok=True)
+                self._optimizer_step(family, loss_value, parts)
             if self.args.save_steps > 0 and self.step % int(self.args.save_steps) == 0:
                 self.save("step")
             if time.monotonic() >= self._next_eval:
@@ -480,23 +537,49 @@ class WeekendTrainer(Trainer):
 
         assert self.model is not None and self.localizer is not None and self.embedder is not None
         lora = [param for param in self.model.parameters() if param.requires_grad]
-        loc = [param for param in self.localizer.parameters() if param.requires_grad]
-        if not lora:
+        loc_body: list[Any] = []
+        loc_std: list[Any] = []
+        for name, param in self.localizer.named_parameters():
+            if not param.requires_grad:
+                continue
+            if name.startswith("v_std_head."):
+                loc_std.append(param)
+            else:
+                loc_body.append(param)
+        loc = loc_body + loc_std
+        if not self.freeze_lora and not lora:
             raise RuntimeError("no trainable LoRA parameters")
-        if not loc:
-            raise RuntimeError("no trainable localizer parameters")
+        if self.freeze_lora and lora:
+            raise RuntimeError("--freeze-lora left trainable LoRA parameters")
+        if not loc_body or not loc_std:
+            raise RuntimeError("missing trainable localizer body or v_std_head parameters")
         lora_ids = {id(param) for param in lora}
         if any(id(param) in lora_ids for param in loc):
             raise RuntimeError("localizer parameters are inside the LoRA optimizer")
         if {id(param) for param in self.embedder.parameters()} & lora_ids:
             raise RuntimeError("coord embedder is trainable")
-        self.opt_lora = bnb.optim.PagedAdamW8bit(
-            lora, lr=self.args.lr, weight_decay=0.0,
-        )
         self.opt_loc = torch.optim.AdamW(
-            loc, lr=self.args.localizer_lr, weight_decay=0.01,
+            [
+                {
+                    "params": loc_body,
+                    "lr": float(self.args.localizer_lr),
+                    "weight_decay": 0.01,
+                },
+                {
+                    "params": loc_std,
+                    "lr": float(self.args.v_std_lr),
+                    "weight_decay": 0.0,
+                },
+            ],
         )
-        self.optimizer = self.opt_lora
+        if self.freeze_lora:
+            self.opt_lora = None
+            self.optimizer = self.opt_loc
+        else:
+            self.opt_lora = bnb.optim.PagedAdamW8bit(
+                lora, lr=self.args.lr, weight_decay=0.0,
+            )
+            self.optimizer = self.opt_lora
         self._lora_params = lora
         self._loc_params = loc
 
@@ -510,9 +593,13 @@ class WeekendTrainer(Trainer):
         ) -> float:
             return _factor(step, _warmup, _total, _floor)
 
-        self.sched_lora = torch.optim.lr_scheduler.LambdaLR(self.opt_lora, factor)
         self.sched_loc = torch.optim.lr_scheduler.LambdaLR(self.opt_loc, factor)
-        self.scheduler = self.sched_lora
+        if self.opt_lora is not None:
+            self.sched_lora = torch.optim.lr_scheduler.LambdaLR(self.opt_lora, factor)
+            self.scheduler = self.sched_lora
+        else:
+            self.sched_lora = None
+            self.scheduler = self.sched_loc
 
     def _pick_family(self) -> str:
         roll = self.rng.random()
@@ -627,7 +714,10 @@ class WeekendTrainer(Trainer):
             recorded = self._record_feedback(builds, metas, spec.stage)
         elif spec.inject != "oracle":
             raise RuntimeError(f"family {family!r} has inject {spec.inject!r}")
-        self.model.train()
+        if self.freeze_lora:
+            self.model.eval()
+        else:
+            self.model.train()
         if hasattr(self.model, "gradient_checkpointing_disable"):
             self.model.gradient_checkpointing_disable()
         self.model.config.use_cache = True
@@ -655,33 +745,44 @@ class WeekendTrainer(Trainer):
         width = int(packed["input_ids"].shape[1])
         self._heartbeat(spec.stage, "suffix", len(builds), lcp + width)
         self.embedder.set_pending(coords, positions)
-        out = self.model(
-            **packed, use_cache=True, output_hidden_states=True, logits_to_keep=1,
-        )
-        if out.past_key_values is None:
-            raise RuntimeError(
-                "suffix forward returned no past_key_values; the prefix cache was dropped"
+        if self.freeze_lora:
+            with torch.no_grad():
+                out = self.model(
+                    **packed, use_cache=True, output_hidden_states=False, logits_to_keep=1,
+                )
+            if out.past_key_values is None:
+                raise RuntimeError(
+                    "suffix forward returned no past_key_values; the prefix cache was dropped"
+                )
+            lm = None
+        else:
+            out = self.model(
+                **packed, use_cache=True, output_hidden_states=True, logits_to_keep=1,
             )
-        hidden_states = getattr(out, "hidden_states", None)
-        if not hidden_states:
-            raise RuntimeError("suffix forward returned no hidden states")
-        lm_hidden = hidden_states[-1]
-        if int(lm_hidden.shape[1]) != width:
-            raise RuntimeError(
-                f"suffix hidden length {int(lm_hidden.shape[1])} != {width}"
+            if out.past_key_values is None:
+                raise RuntimeError(
+                    "suffix forward returned no past_key_values; the prefix cache was dropped"
+                )
+            hidden_states = getattr(out, "hidden_states", None)
+            if not hidden_states:
+                raise RuntimeError("suffix forward returned no hidden states")
+            lm_hidden = hidden_states[-1]
+            if int(lm_hidden.shape[1]) != width:
+                raise RuntimeError(
+                    f"suffix hidden length {int(lm_hidden.shape[1])} != {width}"
+                )
+            if not predictors:
+                raise RuntimeError("image batch has no reply tokens")
+            gathered = torch.stack(
+                [lm_hidden[row, index] for row, index in predictors], dim=0,
             )
-        if not predictors:
-            raise RuntimeError("image batch has no reply tokens")
-        gathered = torch.stack(
-            [lm_hidden[row, index] for row, index in predictors], dim=0,
-        )
-        gathered = gathered.to(dtype=_lm_head_dtype(self.model))
-        logits = apply_lm_head_chunked(self.model, gathered, 1024)
-        target = torch.tensor(labels, dtype=torch.long, device=gathered.device)
-        token_loss = torch.nn.functional.cross_entropy(
-            logits.float(), target, reduction="none",
-        )
-        lm = token_loss.mean()
+            gathered = gathered.to(dtype=_lm_head_dtype(self.model))
+            logits = apply_lm_head_chunked(self.model, gathered, 1024)
+            target = torch.tensor(labels, dtype=torch.long, device=gathered.device)
+            token_loss = torch.nn.functional.cross_entropy(
+                logits.float(), target, reduction="none",
+            )
+            lm = token_loss.mean()
         tapped = self.tap.take()
         queries = self._reply_queries(tapped, positions, metas)
         label_rows, mode_rows = self._label_rows(metas)
@@ -711,15 +812,22 @@ class WeekendTrainer(Trainer):
         if v_rms is not None:
             self._finite(v_rms, "v_rms")
         weight = float(self.args.localizer_weight)
-        if weight != 0.0:
-            total = lm + weight * loc
+        if self.freeze_lora:
+            if weight == 0.0:
+                raise RuntimeError("--freeze-lora requires --localizer-weight != 0")
+            total = weight * loc
+            parts: dict[str, tuple[float, int]] = {
+                family: (float(total.detach()), 1),
+                "localizer": (float(loc.detach()), 1),
+            }
         else:
-            total = lm
-        parts: dict[str, tuple[float, int]] = {
-            family: (float(total.detach()), 1),
-            "lm": (float(lm.detach()), 1),
-            "localizer": (float(loc.detach()), 1),
-        }
+            assert lm is not None
+            total = lm + weight * loc if weight != 0.0 else lm
+            parts = {
+                family: (float(total.detach()), 1),
+                "lm": (float(lm.detach()), 1),
+                "localizer": (float(loc.detach()), 1),
+            }
         if v_rms is not None:
             parts["v_rms"] = (v_rms, 1)
         return total, parts
@@ -946,29 +1054,258 @@ class WeekendTrainer(Trainer):
             v_rms = float(dist2.mean().sqrt())
         return loss, v_rms
 
+    def _append_mark_wall_log(self, row: dict[str, Any]) -> None:
+        if self._mark_log_path is None:
+            return
+        self._mark_log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._mark_log_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def _mark_wall_step(self) -> bool:
+        """One Family H step: 1 sealed 1-gold blocked board, 1 text sample,
+        Localizer-only PPO/GRPO + failure-gated sigma + supervised ``s`` at
+        the closing ``]`` of ``[MARK]``. Returns False when no ``[MARK]``
+        was emitted (caller continues with zero optimizer step)."""
+        assert (
+            self.model is not None and self.localizer is not None
+            and self.tap is not None and self.embedder is not None
+            and self.collator is not None and self.vram is not None
+            and self.tmp is not None and self.opt_loc is not None
+            and self.sched_loc is not None and self._mark_gen is not None
+        )
+        self._h_attempts += 1
+        h_step = self._h_attempts
+        self.vram.set_stage("mark_wall")
+        path, settings, messages = build_mark_wall_messages(
+            self.rng, self.tmp, self.step, tag=f"train_mw_{h_step}",
+        )
+        try:
+            self.model.eval()
+            self.localizer.eval()
+            self._use_cache(True)
+            self._discard_tap()
+            inputs = _encode_prompt(self, messages)
+            prompt_len = int(inputs["input_ids"].shape[1])
+            self._heartbeat("mark_wall", "rollout", 1, prompt_len)
+            roll = rollout_mark_wall(
+                self.model,
+                self.tap,
+                self.localizer,
+                self.embedder,
+                inputs,
+                tokenizer=self.collator.tokenizer,
+                terminator=int(self.terminator),
+                temperature=float(self.args.mark_temperature),
+                max_new_tokens=int(self.args.mark_max_new_tokens),
+                generator=self._mark_gen,
+            )
+            if not roll["emitted_mark"] or roll["mark_query"] is None:
+                self._win_sum["H_mark_rate"] = self._win_sum.get("H_mark_rate", 0.0)
+                self._win_n["H_mark_rate"] = self._win_n.get("H_mark_rate", 0) + 1
+                self._append_mark_wall_log({
+                    "step": self.step,
+                    "h_step": h_step,
+                    "t": round(time.time(), 3),
+                    "emitted_mark": False,
+                    "n_reply_tokens": int(roll["n_tokens"]),
+                    "reply": roll["text"],
+                })
+                return False
+
+            agent = (float(settings["agent_x"]), float(settings["agent_y"]))
+            gold = (float(settings["gold"][0][0]), float(settings["gold"][0][1]))
+            walls = settings["walls"]
+            interior_wall = [float(x) for x in walls[-1]]
+            grid = roll["grid"]
+            mark_query = roll["mark_query"]
+
+            with torch.no_grad():
+                coords_old, _logits_old, v_std_old = self.localizer.forward_dist(
+                    grid, mark_query,
+                )
+                mu_old = coords_old[0, 0, 2:4].detach()
+                sigma_old = v_std_old[0, 0].detach()
+                k = int(self.args.mark_k)
+                noise = torch.randn(
+                    (k, 2),
+                    device=mu_old.device, dtype=torch.float32,
+                    generator=self._mark_gen,
+                )
+                v_raw = mu_old.unsqueeze(0) + sigma_old.unsqueeze(0) * noise
+                old_log_prob = v_log_prob(
+                    v_raw, mu_old.expand(k, 2), sigma_old.expand(k, 1),
+                )
+
+            v_pts_cpu = v_raw.detach().cpu().tolist()
+            rew_list = [waypoint_reward(pt, agent, gold, walls) for pt in v_pts_cpu]
+            rewards = torch.tensor(rew_list, dtype=torch.float32, device=mu_old.device)
+            n_wins = int(sum(1 for r in rew_list if r > 0.5))
+            win_rate = float(n_wins) / float(k)
+            mu_before = [round(float(v), 6) for v in mu_old.cpu().tolist()]
+            sigma_before = round(float(sigma_old.cpu().item()), 6)
+            mu_win = waypoint_reward(mu_before, agent, gold, walls) > 0.5
+
+            self._heartbeat("mark_wall", "ppo", k, prompt_len)
+            metrics = mark_wall_ppo_step(
+                self.localizer,
+                self.opt_loc,
+                self._loc_params,
+                grid=grid,
+                mark_query=mark_query,
+                s_true=torch.tensor(agent, dtype=torch.float32, device=mu_old.device),
+                rewards=rewards,
+                v_raw=v_raw,
+                mu_old=mu_old,
+                sigma_old=sigma_old,
+                old_log_prob=old_log_prob,
+                ppo_epochs=int(self.args.mark_ppo_epochs),
+                clip_eps=float(self.args.mark_clip_eps),
+                kl_stop=float(self.args.mark_kl_stop),
+                explore_beta=float(self.args.mark_explore_beta),
+                sigma_explore=float(self.args.mark_sigma_explore),
+                tight_gamma=float(self.args.mark_tight_gamma),
+                sigma_tight=float(self.args.mark_sigma_tight),
+                s_weight=float(self.args.mark_s_weight),
+                cell_ce_weight=float(self.args.cell_ce_weight),
+                clip_norm=float(self.args.localizer_clip),
+                frozen_params=self._lora_params,
+            )
+            self.sched_loc.step()
+            self.step += 1
+
+            loc_lrs = self.sched_loc.get_last_lr()
+            loc_lr = float(loc_lrs[0])
+            v_std_lr = float(loc_lrs[1]) if len(loc_lrs) > 1 else loc_lr
+            mu_after_win = waypoint_reward(metrics["mu_after"], agent, gold, walls) > 0.5
+            self._append_mark_wall_log({
+                "step": self.step,
+                "h_step": h_step,
+                "t": round(time.time(), 3),
+                "emitted_mark": True,
+                "n_reply_tokens": int(roll["n_tokens"]),
+                "reply": roll["text"],
+                "sigma_before": sigma_before,
+                "sigma_after": metrics["sigma_after"],
+                "mu_before": mu_before,
+                "mu_after": metrics["mu_after"],
+                "mu_win": mu_win,
+                "mu_after_win": mu_after_win,
+                "win_rate": round(win_rate, 6),
+                "n_wins": n_wins,
+                "k": k,
+                "s_pred": metrics["s_pred"],
+                "s_true": [round(agent[0], 6), round(agent[1], 6)],
+                "s_err": metrics["s_err"],
+                "pg_loss": round(metrics["pg_loss"], 6),
+                "explore_loss": round(metrics["explore_loss"], 6),
+                "tight_loss": round(metrics["tight_loss"], 6),
+                "s_loss": round(metrics["s_loss"], 6),
+                "total_loss": round(metrics["total_loss"], 6),
+                "kl": round(metrics["kl"], 6),
+                "ppo_epochs_run": int(metrics["ppo_epochs_run"]),
+                "grad_norm_localizer": round(metrics["grad_norm_localizer"], 6),
+                "localizer_lr": loc_lr,
+                "v_std_lr": v_std_lr,
+                "agent_xy": [round(agent[0], 6), round(agent[1], 6)],
+                "gold_xy": [round(gold[0], 6), round(gold[1], 6)],
+                "interior_wall": [round(v, 6) for v in interior_wall],
+            })
+            parts: dict[str, tuple[float, int]] = {
+                "H": (metrics["total_loss"], 1),
+                "localizer": (metrics["total_loss"], 1),
+                "H_win_rate": (win_rate, 1),
+                "H_mu_win": (1.0 if mu_win else 0.0, 1),
+                "H_sigma": (sigma_before, 1),
+                "H_mark_rate": (1.0, 1),
+                "H_s_err": (metrics["s_err"], 1),
+            }
+            self._log_step(
+                "H", metrics["total_loss"], 0.0, metrics["grad_norm_localizer"], parts,
+            )
+            return True
+        finally:
+            self.embedder.clear_pending()
+            self._use_cache(False)
+            path.unlink(missing_ok=True)
+            if not self.freeze_lora:
+                self.model.train()
+            self.localizer.train()
+
+    def _bench_mark_wall(self) -> None:
+        """One untimed/timed Family H forward+backward without stepping optimizers."""
+        assert (
+            self.model is not None and self.localizer is not None
+            and self.tap is not None and self.embedder is not None
+            and self.collator is not None and self.tmp is not None
+            and self.opt_loc is not None and self._mark_gen is not None
+        )
+        path, _settings, messages = build_mark_wall_messages(
+            self.rng, self.tmp, self.step, tag="bench_mw",
+        )
+        try:
+            self.model.eval()
+            self.localizer.eval()
+            self._use_cache(True)
+            self._discard_tap()
+            inputs = _encode_prompt(self, messages)
+            roll = rollout_mark_wall(
+                self.model,
+                self.tap,
+                self.localizer,
+                self.embedder,
+                inputs,
+                tokenizer=self.collator.tokenizer,
+                terminator=int(self.terminator),
+                temperature=float(self.args.mark_temperature),
+                max_new_tokens=int(self.args.mark_max_new_tokens),
+                generator=self._mark_gen,
+            )
+            if roll["emitted_mark"] and roll["mark_query"] is not None:
+                self.localizer.train()
+                coords, _logits, v_std = self.localizer.forward_dist(
+                    roll["grid"], roll["mark_query"],
+                )
+                dummy = coords.pow(2).mean() + v_std.pow(2).mean()
+                dummy.backward()
+        finally:
+            self.embedder.clear_pending()
+            self._use_cache(False)
+            path.unlink(missing_ok=True)
+            self.opt_loc.zero_grad(set_to_none=True)
+            if self.opt_lora is not None:
+                self.opt_lora.zero_grad(set_to_none=True)
+            if not self.freeze_lora:
+                self.model.train()
+            self.localizer.train()
+
     def _optimizer_step(
         self, family: str, loss_value: float, parts: dict[str, tuple[float, int]],
     ) -> None:
-        assert self.opt_lora is not None and self.opt_loc is not None
-        assert self.sched_lora is not None and self.sched_loc is not None
-        saw = "localizer" in parts and float(self.args.localizer_weight) != 0.0
-        gn_lora = float(torch.nn.utils.clip_grad_norm_(
-            self._lora_params, float(self.args.max_grad_norm),
-        ))
-        self._finite(gn_lora, "grad_norm")
+        assert self.opt_loc is not None and self.sched_loc is not None
+        saw_loc = "localizer" in parts and float(self.args.localizer_weight) != 0.0
+        saw_lora = (not self.freeze_lora) and self.opt_lora is not None and "lm" in parts
+        gn_lora = 0.0
+        if saw_lora:
+            gn_lora = float(torch.nn.utils.clip_grad_norm_(
+                self._lora_params, float(self.args.max_grad_norm),
+            ))
+            self._finite(gn_lora, "grad_norm")
         gn_loc = 0.0
-        if saw:
+        if saw_loc:
             gn_loc = float(torch.nn.utils.clip_grad_norm_(
                 self._loc_params, float(self.args.localizer_clip),
             ))
             self._finite(gn_loc, "localizer_grad_norm")
-        self.opt_lora.step()
-        if saw:
+        if saw_lora and self.opt_lora is not None and self.sched_lora is not None:
+            self.opt_lora.step()
+            self.sched_lora.step()
+            self.opt_lora.zero_grad(set_to_none=True)
+        if saw_loc:
             self.opt_loc.step()
-        self.sched_lora.step()
-        self.sched_loc.step()
-        self.opt_lora.zero_grad(set_to_none=True)
-        self.opt_loc.zero_grad(set_to_none=True)
+            self.sched_loc.step()
+            self.opt_loc.zero_grad(set_to_none=True)
         self.step += 1
         self._log_step(family, loss_value, gn_lora, gn_loc, parts)
 
@@ -980,7 +1317,7 @@ class WeekendTrainer(Trainer):
         gn_loc: float,
         parts: dict[str, tuple[float, int]],
     ) -> None:
-        assert self.tlog is not None and self.sched_lora is not None and self.sched_loc is not None
+        assert self.tlog is not None and self.sched_loc is not None
         for key, (total, n) in parts.items():
             if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
                 raise RuntimeError(f"task {key} has count {n!r}")
@@ -988,13 +1325,16 @@ class WeekendTrainer(Trainer):
                 raise RuntimeError(f"non-finite task {key}: {total}")
             self._win_sum[key] = self._win_sum.get(key, 0.0) + float(total) * n
             self._win_n[key] = self._win_n.get(key, 0) + n
-        lr = float(self.sched_lora.get_last_lr()[0])
-        loc_lr = float(self.sched_loc.get_last_lr()[0])
+        lr = 0.0 if self.sched_lora is None else float(self.sched_lora.get_last_lr()[0])
+        loc_lrs = self.sched_loc.get_last_lr()
+        loc_lr = float(loc_lrs[0])
+        v_std_lr = float(loc_lrs[1]) if len(loc_lrs) > 1 else loc_lr
         record = {
             "step": self.step,
             "loss": loss_value,
             "lr": lr,
             "localizer_lr": loc_lr,
+            "v_std_lr": v_std_lr,
             "grad_norm": gn_lora,
             "grad_norm_localizer": gn_loc,
             "family": family,
@@ -1013,9 +1353,17 @@ class WeekendTrainer(Trainer):
                 "task_scope": "window",
             }
             self.tlog.step(window)
+            extra = ""
+            if "H_win_rate" in means:
+                extra = (
+                    f" | H win={means['H_win_rate']:.3f} "
+                    f"mu_win={means.get('H_mu_win', 0.0):.3f} "
+                    f"sigma={means.get('H_sigma', 0.0):.4f} "
+                    f"mark={means.get('H_mark_rate', 0.0):.2f}"
+                )
             logger.info(
-                "step %d %s loss %.4f lr %.3g loc %.3g grad %.3f",
-                self.step, family, loss_value, lr, loc_lr, gn_lora,
+                "step %d %s loss %.4f lr %.3g loc %.3g std_lr %.3g grad %.3f loc_grad %.3f%s",
+                self.step, family, loss_value, lr, loc_lr, v_std_lr, gn_lora, gn_loc, extra,
             )
             self._win_sum.clear()
             self._win_n.clear()
@@ -1037,23 +1385,26 @@ class WeekendTrainer(Trainer):
         keys = [key for key in FAMILY_ORDER if key in self.mix]
         for key in keys:
             self._bench_once(key)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        started = time.perf_counter()
-        timed = 0
-        for _ in range(2):
-            for key in keys:
+        per_key: dict[str, float] = {}
+        for key in keys:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            started = time.perf_counter()
+            for _ in range(2):
                 self._bench_once(key)
-                timed += 1
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        elapsed = time.perf_counter() - started
-        if elapsed <= 0.0 or timed <= 0:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            per_key[key] = (time.perf_counter() - started) / 2.0
+        expected_s = sum(float(self.mix[key]) * per_key[key] for key in keys)
+        if expected_s <= 0.0:
             raise RuntimeError("bench timer did not advance")
-        return timed / elapsed
+        return 1.0 / expected_s
 
     def _bench_once(self, family: str) -> None:
-        assert self.embedder is not None and self.opt_lora is not None and self.opt_loc is not None
+        assert self.embedder is not None and self.opt_loc is not None
+        if family == "H":
+            self._bench_mark_wall()
+            return
         path: Path | None = None
         try:
             loss, path, _parts = self._example_loss(family)
@@ -1063,7 +1414,8 @@ class WeekendTrainer(Trainer):
             self.embedder.clear_pending()
             if path is not None:
                 path.unlink(missing_ok=True)
-            self.opt_lora.zero_grad(set_to_none=True)
+            if self.opt_lora is not None:
+                self.opt_lora.zero_grad(set_to_none=True)
             self.opt_loc.zero_grad(set_to_none=True)
 
     def _discard_tap(self) -> None:
@@ -1126,8 +1478,10 @@ class WeekendTrainer(Trainer):
             "kept_layer": KEPT_LAYER,
             "model_key": self.spec.key,
             "format": "peft",
-            "lr": self.args.lr,
+            "lr": 0.0 if self.freeze_lora else self.args.lr,
             "localizer_lr": self.args.localizer_lr,
+            "v_std_lr": self.args.v_std_lr,
+            "freeze_lora": self.freeze_lora,
         })
         logger.info("saved %s (%s) step %d", dest, reason, self.step)
 
@@ -1201,6 +1555,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--localizer-lr", type=float, default=1e-4)
+    parser.add_argument("--v-std-lr", type=float, default=3e-4)
+    parser.add_argument(
+        "--freeze-lora", action="store_true",
+        help="Freeze Gemma LoRA across all families (Localizer-only training; "
+             "automatically drops LoRA-only family F).",
+    )
     parser.add_argument("--localizer-weight", type=float, default=1.0)
     parser.add_argument("--cell-ce-weight", type=float, default=0.5)
     parser.add_argument("--localizer-clip", type=float, default=1.0)
@@ -1214,6 +1574,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--mix", default=None, help=mix_help())
+    parser.add_argument("--mark-k", type=int, default=DEFAULT_MARK_K)
+    parser.add_argument("--mark-ppo-epochs", type=int, default=DEFAULT_MARK_PPO_EPOCHS)
+    parser.add_argument("--mark-clip-eps", type=float, default=DEFAULT_MARK_CLIP_EPS)
+    parser.add_argument("--mark-kl-stop", type=float, default=DEFAULT_MARK_KL_STOP)
+    parser.add_argument("--mark-explore-beta", type=float, default=DEFAULT_MARK_EXPLORE_BETA)
+    parser.add_argument("--mark-sigma-explore", type=float, default=DEFAULT_MARK_SIGMA_EXPLORE)
+    parser.add_argument("--mark-tight-gamma", type=float, default=DEFAULT_MARK_TIGHT_GAMMA)
+    parser.add_argument("--mark-sigma-tight", type=float, default=DEFAULT_MARK_SIGMA_TIGHT)
+    parser.add_argument("--mark-s-weight", type=float, default=DEFAULT_MARK_S_WEIGHT)
+    parser.add_argument("--mark-temperature", type=float, default=DEFAULT_MARK_TEMPERATURE)
+    parser.add_argument("--mark-max-new-tokens", type=int, default=DEFAULT_MARK_MAX_NEW_TOKENS)
     parser.add_argument("--no-supervise", action="store_true")
     return parser
 
@@ -1227,8 +1598,16 @@ def main() -> None:
         raise SystemExit("--grad-accum must be 1")
     if args.monday == (args.hours > 0.0):
         raise SystemExit("pass exactly one of --monday and --hours")
-    if args.lr <= 0.0 or args.localizer_lr <= 0.0:
+    if args.lr <= 0.0 or args.localizer_lr <= 0.0 or args.v_std_lr <= 0.0:
         raise SystemExit("learning rates must be positive")
+    if args.mark_k < 1 or args.mark_ppo_epochs < 1 or args.mark_max_new_tokens < 1:
+        raise SystemExit("--mark-k, --mark-ppo-epochs, --mark-max-new-tokens must be >= 1")
+    if args.mark_clip_eps <= 0.0 or args.mark_kl_stop <= 0.0:
+        raise SystemExit("--mark-clip-eps and --mark-kl-stop must be positive")
+    if args.mark_sigma_explore <= 0.0 or args.mark_sigma_tight <= 0.0:
+        raise SystemExit("--mark-sigma-explore and --mark-sigma-tight must be positive")
+    if args.mark_temperature < 0.0:
+        raise SystemExit("--mark-temperature must be >= 0")
     if args.save_steps < 1:
         raise SystemExit("--save-steps must be positive")
     if args.eval_hours <= 0.0:

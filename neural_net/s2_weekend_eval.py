@@ -443,6 +443,118 @@ def _eval_shift(trainer: Any, rng: random.Random, tmp: Path) -> list[dict[str, A
     return rows
 
 
+MARK_WALL_EVAL_N = 32
+
+
+def build_mark_wall_messages(
+    rng: random.Random,
+    tmp: Path,
+    step: int,
+    *,
+    tag: str = "mark_wall",
+) -> tuple[Path, dict[str, Any], list[dict]]:
+    """Deal one sealed 1-gold blocked-wall board and build the Family H prompt."""
+    from agent.config import CONFIG
+    from neural_net.mark_wall import MARK_WALL_USER, new_blocked_wall_game
+    from neural_net.render import canonical_frame
+
+    game = new_blocked_wall_game(game_size=CONFIG.game_size, rng=rng)
+    settings = game_io.game_to_settings_dict(game)
+    frame = canonical_frame(game)
+    path = tmp / f"{tag}_{step}_{rng.randrange(1 << 30)}.png"
+    Image.fromarray(frame, mode="RGB").save(path)
+    try:
+        targets = _begin_targets(settings)
+        gold_phrases = [p for cand, p, _pt in targets if cand == "gold"]
+        phrase = gold_phrases[0] if gold_phrases else "the gold"
+        notepad = _note(phrase, rng)
+        system = fake_s2_system(rng)
+        messages = _build_game_messages(
+            system, str(path), "", MARK_WALL_USER, notepad=notepad,
+        )
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return path, settings, messages
+
+
+def _eval_mark_wall(trainer: Any, rng: random.Random, tmp: Path) -> list[dict[str, Any]]:
+    """Held-out blocked-wall [MARK] eval: emission rate, mu win, sample win, sigma, s RMS."""
+    from neural_net.mark_wall import (
+        DEFAULT_MARK_K,
+        DEFAULT_MARK_MAX_NEW_TOKENS,
+        rollout_mark_wall,
+        waypoint_reward,
+    )
+
+    rows: list[dict[str, Any]] = []
+    tokenizer = trainer.collator.tokenizer
+    gen = torch.Generator(device=trainer.device).manual_seed(int(trainer.step) + 997)
+    prev_model_training = bool(trainer.model.training)
+    trainer.model.eval()
+    trainer.localizer.eval()
+    try:
+        for idx in range(MARK_WALL_EVAL_N):
+            path, settings, messages = build_mark_wall_messages(
+                rng, tmp, int(trainer.step), tag=f"eval_mw_{idx}",
+            )
+            try:
+                trainer._discard_tap()
+                inputs = _encode_prompt(trainer, messages)
+                roll = rollout_mark_wall(
+                    trainer.model,
+                    trainer.tap,
+                    trainer.localizer,
+                    trainer.embedder,
+                    inputs,
+                    tokenizer=tokenizer,
+                    terminator=int(trainer.terminator),
+                    temperature=0.0,
+                    max_new_tokens=DEFAULT_MARK_MAX_NEW_TOKENS,
+                )
+                emitted = bool(roll["emitted_mark"])
+                scores: dict[str, Any] = {"emitted_mark": emitted}
+                agent = (float(settings["agent_x"]), float(settings["agent_y"]))
+                gold = (float(settings["gold"][0][0]), float(settings["gold"][0][1]))
+                walls = settings["walls"]
+                mu_out: list[float] | None = None
+                std_out: float | None = None
+                if emitted and roll["mark_query"] is not None:
+                    with torch.no_grad():
+                        coords, _logits, v_std = trainer.localizer.forward_dist(
+                            roll["grid"], roll["mark_query"],
+                        )
+                    s_pred = [float(v) for v in coords[0, 0, 0:2].cpu().tolist()]
+                    mu_v = coords[0, 0, 2:4]
+                    sig = v_std[0, 0]
+                    mu_out = [float(v) for v in mu_v.cpu().tolist()]
+                    std_out = float(sig.cpu().item())
+                    noise = torch.randn(
+                        (DEFAULT_MARK_K, 2),
+                        device=mu_v.device, dtype=torch.float32, generator=gen,
+                    )
+                    draws = (mu_v.unsqueeze(0) + sig.unsqueeze(0) * noise).cpu().tolist()
+                    wins = [waypoint_reward(pt, agent, gold, walls) for pt in draws]
+                    scores["mu_win"] = waypoint_reward(mu_out, agent, gold, walls) > 0.5
+                    scores["sample_win_rate"] = float(sum(wins) / len(wins))
+                    scores["v_std"] = std_out
+                    scores["s_dist"] = _dist(s_pred, agent)
+                rows.append({
+                    "family": "mark_wall",
+                    "task": "mark_wall",
+                    "reply": roll["text"],
+                    "mu": mu_out,
+                    "v_std": std_out,
+                    "scores": scores,
+                })
+            finally:
+                path.unlink(missing_ok=True)
+    finally:
+        if prev_model_training:
+            trainer.model.train()
+    return rows
+
+
 def _eval_anchor(trainer: Any) -> dict[str, float]:
     held = list(trainer.holdout[:HOLDOUT_EVAL])
     if not held:
@@ -684,10 +796,12 @@ def _summarize(
             "move_token_correct",
         ),
         "shift": ("format_ok", "shift_sign_ok", "shift_hit"),
+        "mark_wall": ("emitted_mark", "mu_win"),
     }
     mean_keys = {
         "gaze/oracle": ("hour_reward",),
         "gaze/game": ("hour_reward",),
+        "mark_wall": ("sample_win_rate", "v_std"),
     }
     rms_keys = {
         "gaze/game": ("v_dist",),
@@ -695,6 +809,7 @@ def _summarize(
         "begin": ("v_dist",),
         "retarget": ("v_dist",),
         "shift": ("v_dist",),
+        "mark_wall": ("s_dist",),
     }
     prefix = {
         "gaze/oracle": "A_",
@@ -703,6 +818,7 @@ def _summarize(
         "begin": "D_",
         "retarget": "E_",
         "shift": "G_",
+        "mark_wall": "H_",
     }
     for name, keys in rate_keys.items():
         rows = [row for row in samples if row["family"] == name]
@@ -725,7 +841,7 @@ def _summarize(
             stat = _rms(rows, key)
             if stat is None:
                 continue
-            label = "v_rms" if key == "v_dist" else key
+            label = "v_rms" if key == "v_dist" else ("s_rms" if key == "s_dist" else key)
             group[label] = stat
             metrics[prefix[name] + label] = stat["rms"]
             metrics[prefix[name] + label + "_n"] = float(stat["n"])

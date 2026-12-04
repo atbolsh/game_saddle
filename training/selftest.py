@@ -2986,6 +2986,118 @@ def t1_pure() -> str:
             _gw_dict["walls"], _gw_dict["openings"],
         )
         assert len(_gw_rec) == len(_gw_dict["walls"])
+
+    # ---- Family H (mark_wall): visibility, blocked board, Localizer-only PPO, mix
+    from neural_net.mark_wall import (
+        MARK_WALL_USER,
+        gaussian_kl_isotropic,
+        has_valid_waypoint,
+        mark_wall_ppo_step,
+        new_blocked_wall_game,
+        segment_clear,
+        segment_clear_of_wall,
+        waypoint_reward,
+    )
+    from neural_net.s2_families import default_mix, parse_mix
+
+    assert MARK_WALL_USER == (
+        "Since you can't reach the gold directly, try to use the [MARK] tool "
+        "to pick an intermediate spot (from which you can reach the gold later). "
+        "Do nothing else."
+    )
+    # Axis-aligned wall blocking (0.2, 0.5) -> (0.8, 0.5); waypoint (0.5, 0.85) goes around
+    _bar = [0.45, 0.20, 0.10, 0.50, 0.0]
+    assert not segment_clear_of_wall((0.2, 0.5), (0.8, 0.5), _bar)
+    assert segment_clear_of_wall((0.2, 0.5), (0.5, 0.85), _bar)
+    assert segment_clear_of_wall((0.5, 0.85), (0.8, 0.5), _bar)
+    assert waypoint_reward((0.5, 0.85), (0.2, 0.5), (0.8, 0.5), [_bar]) == 1.0
+    assert waypoint_reward((0.5, 0.5), (0.2, 0.5), (0.8, 0.5), [_bar]) == 0.0
+    assert waypoint_reward((-0.1, 0.85), (0.2, 0.5), (0.8, 0.5), [_bar]) == 0.0
+    # Rotated 90-degree horizontal wall centered across y ~ 0.5
+    _rot_bar = [0.75, 0.45, 0.10, 0.50, _math.pi / 2.0]
+    assert not segment_clear_of_wall((0.5, 0.2), (0.5, 0.8), _rot_bar)
+    assert segment_clear_of_wall((0.5, 0.2), (0.15, 0.5), _rot_bar)
+    assert waypoint_reward((0.15, 0.5), (0.5, 0.2), (0.5, 0.8), [_rot_bar]) == 1.0
+
+    # 20 blocked sealed 1-gold boards
+    _mw_rng = random.Random(20261204)
+    for _ in range(20):
+        _bg = new_blocked_wall_game(game_size=128, rng=_mw_rng)
+        _bs = _bg.settings
+        assert len(_bs.gold) == 1
+        assert len(_bs.walls) == 5
+        assert settings_to_dict(_bs)["openings"] == []
+        _ba = (float(_bs.agent_x), float(_bs.agent_y))
+        _bgold = (float(_bs.gold[0][0]), float(_bs.gold[0][1]))
+        assert not segment_clear(_ba, _bgold, _bs.walls)
+        assert has_valid_waypoint(_ba, _bgold, _bs.walls)
+
+    # Localizer-only PPO/GRPO: all-0 widens sigma, mixed pulls mu, s improves, 0 trunk grad
+    _kl0 = gaussian_kl_isotropic(
+        torch.tensor([0.5, 0.5]), torch.tensor([0.05]),
+        torch.tensor([0.5, 0.5]), torch.tensor([0.05]),
+    )
+    assert abs(float(_kl0.item())) < 1e-6
+    _mw_loc = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    _mw_body = [p for n, p in _mw_loc.named_parameters() if not n.startswith("v_std_head.")]
+    _mw_std = [p for n, p in _mw_loc.named_parameters() if n.startswith("v_std_head.")]
+    _mw_opt = torch.optim.AdamW([
+        {"params": _mw_body, "lr": 1e-3, "weight_decay": 0.01},
+        {"params": _mw_std, "lr": 5e-3, "weight_decay": 0.0},
+    ])
+    _dummy_lora = torch.nn.Parameter(torch.randn(4, 4))
+    _mw_grid = torch.randn(1, GRID_CELLS, 16)
+    _mw_q = torch.randn(1, 1, 16)
+    _mw_s_true = torch.tensor([0.2, 0.8])
+    with torch.no_grad():
+        _c0, _, _sig0 = _mw_loc.forward_dist(_mw_grid, _mw_q)
+        _mu0 = _c0[0, 0, 2:4].clone()
+        _s0_val = float(_sig0[0, 0, 0].item())
+        _v_zero = _mu0.unsqueeze(0) + _sig0[0, 0].unsqueeze(0) * torch.randn(16, 2)
+        _lp0 = v_log_prob(_v_zero, _mu0.expand(16, 2), _sig0[0, 0].expand(16, 1))
+    _out_zero = mark_wall_ppo_step(
+        _mw_loc, _mw_opt, _mw_body + _mw_std,
+        grid=_mw_grid, mark_query=_mw_q, s_true=_mw_s_true,
+        rewards=torch.zeros(16), v_raw=_v_zero, mu_old=_mu0,
+        sigma_old=_sig0[0, 0], old_log_prob=_lp0,
+        ppo_epochs=2, frozen_params=[_dummy_lora],
+    )
+    assert _out_zero["sigma_after"] > _s0_val, (_out_zero["sigma_after"], _s0_val)
+    assert _dummy_lora.grad is None
+
+    # Mixed rewards: hits near mu + (0.1, 0.1), misses near mu - (0.1, 0.1)
+    with torch.no_grad():
+        _c1, _, _sig1 = _mw_loc.forward_dist(_mw_grid, _mw_q)
+        _mu1 = _c1[0, 0, 2:4].clone()
+        _v_pos = _mu1.unsqueeze(0) + torch.tensor([[0.08, 0.08]]).expand(8, 2)
+        _v_neg = _mu1.unsqueeze(0) - torch.tensor([[0.08, 0.08]]).expand(8, 2)
+        _v_mix = torch.cat((_v_pos, _v_neg), dim=0)
+        _r_mix = torch.cat((torch.ones(8), torch.zeros(8)), dim=0)
+        _lp1 = v_log_prob(_v_mix, _mu1.expand(16, 2), _sig1[0, 0].expand(16, 1))
+    _out_mix = mark_wall_ppo_step(
+        _mw_loc, _mw_opt, _mw_body + _mw_std,
+        grid=_mw_grid, mark_query=_mw_q, s_true=_mw_s_true,
+        rewards=_r_mix, v_raw=_v_mix, mu_old=_mu1,
+        sigma_old=_sig1[0, 0], old_log_prob=_lp1,
+        ppo_epochs=2, frozen_params=[_dummy_lora],
+    )
+    assert _out_mix["mu_after"][0] > float(_mu1[0].item())
+    assert _out_mix["mu_after"][1] > float(_mu1[1].item())
+    assert _dummy_lora.grad is None
+
+    # Family weights: G=0, H=0.50, A..F proportional
+    _dm = default_mix()
+    assert _dm["G"] == 0.0 and _dm["H"] == 0.50
+    assert abs(sum(_dm.values()) - 1.0) < 1e-9
+    assert _dm["A"] == 0.10 and _dm["B"] == 0.10 and _dm["C"] == 0.10
+    assert _dm["D"] == 0.075 and _dm["E"] == 0.075 and _dm["F"] == 0.05
+    _pm = parse_mix(None)
+    assert "G" not in _pm and abs(_pm["H"] - 0.50) < 1e-9
+    _pm_sub = parse_mix("H=0.7,C=0.3,A=0,B=0,D=0,E=0,F=0")
+    assert set(_pm_sub) == {"C", "H"} and abs(_pm_sub["H"] - 0.7) < 1e-9
     checks += 1
 
     return (
@@ -2995,7 +3107,8 @@ def t1_pure() -> str:
         "multi-gold datagen flag, openings, end-game parse, prompt "
         "composition, openings backfill, leak scrubber, core-tip seed, "
         "step estimate, cosine floor, nams retrieval off, "
-        "openings reconcile, lcb v6 compare, sports-learning mark)"
+        "openings reconcile, lcb v6 compare, sports-learning mark, "
+        "family H mark-wall RL)"
     )
 
 
