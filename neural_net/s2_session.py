@@ -144,6 +144,7 @@ class S2GameSession:
         *,
         n_gold: int | None = 1,
         opening: str = "require",
+        num_extra_walls: int = 0,
         seed: int | None = None,
         game_size: int | None = None,
         gaze_replay: str | None = None,
@@ -151,6 +152,7 @@ class S2GameSession:
         self.net = net
         self.n_gold = n_gold
         self.opening = opening
+        self.num_extra_walls = int(num_extra_walls)
         self.seed = seed
         # ``full``, ``anchor`` or ``off``; None reads $S2_GAZE_REPLAY, then
         # ``full``. May be reassigned between turns.
@@ -209,6 +211,7 @@ class S2GameSession:
                 gameSize=self.game_size,
                 n_gold=self.n_gold,
                 opening=self.opening,
+                num_extra_walls=self.num_extra_walls,
             )
         finally:
             if self.seed is not None:

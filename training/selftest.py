@@ -2964,8 +2964,28 @@ def t1_pure() -> str:
     _play_src = (_root / "notebooks" / "play.ipynb").read_text()
     assert "session.render_frame()" in _play_src
     assert "format_v_std" in _play_src
+    assert "fs-wall-switch" in _play_src
+    assert "num_extra_walls=1 if state" in _play_src
     _ts2_src = (_root / "notebooks" / "testing_s2.ipynb").read_text()
     assert "format_v_std" in _ts2_src
+
+    # Internal wall option on new_multi_gold_game + rotated interior walls in boundary_openings
+    _gw_sealed = new_multi_gold_game(
+        n_gold=1, opening="forbid", num_extra_walls=1,
+    )
+    assert len(_gw_sealed.settings.walls) == 5, len(_gw_sealed.settings.walls)
+    assert settings_to_dict(_gw_sealed.settings)["openings"] == []
+    for _ in range(15):
+        _gw_open = new_multi_gold_game(
+            n_gold=1, opening="require", num_extra_walls=1,
+        )
+        assert len(_gw_open.settings.walls) == 6, len(_gw_open.settings.walls)
+        _gw_dict = settings_to_dict(_gw_open.settings)
+        assert _gw_dict["openings"]
+        _gw_rec = reconcile_walls_to_openings(
+            _gw_dict["walls"], _gw_dict["openings"],
+        )
+        assert len(_gw_rec) == len(_gw_dict["walls"])
     checks += 1
 
     return (
