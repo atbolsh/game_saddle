@@ -207,6 +207,7 @@ PY
 log "verifying analyst model dependencies import"
 python - <<'PY'
 import anthropic  # noqa: F401
+import kernels  # noqa: F401
 import openai  # noqa: F401
 import tiktoken  # noqa: F401
 import transformers
@@ -220,7 +221,7 @@ if not (Version("5.26.0") <= installed < Version("5.27")):
         "transformers %s is outside >=5.26.0,<5.27" % transformers.__version__
     )
 print(
-    "[setup-env] openai, anthropic, tiktoken, xgrammar, AutoModelForMultimodalLM import OK "
+    "[setup-env] openai, anthropic, tiktoken, xgrammar, kernels, AutoModelForMultimodalLM import OK "
     "(transformers %s)." % transformers.__version__,
     flush=True,
 )

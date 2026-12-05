@@ -49,6 +49,9 @@ tiktoken>=0.7.0
 # Required by Qwen/Qwen4-35B-A3B's tokenization_qwen4.py (transformers'
 # dynamic_module_utils.check_imports scans init_xgrammar at load time).
 xgrammar>=0.1.0
+# Compiled Hub kernels (fla Gated DeltaNet + causal_conv1d) for fast Qwen4
+# inference via use_kernels=True.
+kernels>=0.19.0
 datasets>=2.18.0
 huggingface_hub>=0.30.0
 tokenizers>=0.15.0

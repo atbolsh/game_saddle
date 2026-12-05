@@ -3107,6 +3107,8 @@ def t1_pure() -> str:
         build_qwen4_direction_messages,
     )
     from neural_net.qwen4_direction_probe import (
+        DEFAULT_BACKEND,
+        QWEN4_FP8_MODEL_ID,
         QWEN4_IM_END_ID,
         QWEN4_MODEL_ID,
         QWEN4_THINK_END_ID,
@@ -3115,6 +3117,11 @@ def t1_pure() -> str:
     )
 
     assert QWEN4_MODEL_ID == "Qwen/Qwen4-35B-A3B"
+    assert QWEN4_FP8_MODEL_ID == "Qwen/Qwen4-35B-A3B-FP8"
+    assert DEFAULT_BACKEND == "transformers-fp8"
+    _q4_probe_src = (_root / "neural_net" / "qwen4_direction_probe.py").read_text()
+    assert 'experts_implementation="grouped_mm"' in _q4_probe_src
+    assert "use_kernels=True" in _q4_probe_src
     for _forbidden in ("[MOVE]", "[REMEMBER]", "[FLAG]", "[MARK]", "[TIP]", "SYSTEM_PROMPT_S2"):
         assert _forbidden not in QWEN4_DIRECTION_SYSTEM_PROMPT, _forbidden
     assert "qwen_prompts" not in (_root / "agent" / "modes.py").read_text()
