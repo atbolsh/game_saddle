@@ -3098,6 +3098,8 @@ def t1_pure() -> str:
     assert "G" not in _pm and abs(_pm["H"] - 0.50) < 1e-9
     _pm_sub = parse_mix("H=0.7,C=0.3,A=0,B=0,D=0,E=0,F=0")
     assert set(_pm_sub) == {"C", "H"} and abs(_pm_sub["H"] - 0.7) < 1e-9
+    _wt_src = (_root / "neural_net" / "s2_weekend_train.py").read_text()
+    assert "adapter_dir=gemma" in _wt_src
     checks += 1
 
     return (

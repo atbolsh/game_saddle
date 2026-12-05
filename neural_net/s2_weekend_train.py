@@ -139,7 +139,6 @@ from training.train import (
     build_model,
     configure_logging,
     expand_train_kv,
-    load_adapter_state,
     materialize,
     resolve_terminator_id,
 )
@@ -292,10 +291,18 @@ class WeekendTrainer(Trainer):
             warmup_ratio=self.args.warmup_ratio,
             max_grad_norm=self.args.max_grad_norm,
         )
-        model, processor, _, _ = build_model(self.spec, cfg, CONFIG.hf_token)
         gemma = self.start_dir / "gemma"
-        load_adapter_state(model, gemma)
-        model.load_adapter(str(gemma), adapter_name=ANCHOR_ADAPTER, is_trainable=False)
+        model, processor, _, _ = build_model(
+            self.spec,
+            cfg,
+            CONFIG.hf_token,
+            adapter_dir=gemma,
+            is_trainable=not self.freeze_lora,
+        )
+        if not self.freeze_lora:
+            model.load_adapter(
+                str(gemma), adapter_name=ANCHOR_ADAPTER, is_trainable=False,
+            )
         model.set_adapter("default")
         tokenizer = getattr(processor, "tokenizer", processor)
         self.terminator = resolve_terminator_id(model, tokenizer)
