@@ -3100,6 +3100,77 @@ def t1_pure() -> str:
     assert set(_pm_sub) == {"C", "H"} and abs(_pm_sub["H"] - 0.7) < 1e-9
     _wt_src = (_root / "neural_net" / "s2_weekend_train.py").read_text()
     assert "adapter_dir=gemma" in _wt_src
+
+    # ---- Qwen4 sense-of-direction prompt isolation + token-ID thinking parser
+    from agent.qwen_prompts import (
+        QWEN4_DIRECTION_SYSTEM_PROMPT,
+        build_qwen4_direction_messages,
+    )
+    from neural_net.qwen4_direction_probe import (
+        QWEN4_IM_END_ID,
+        QWEN4_MODEL_ID,
+        QWEN4_THINK_END_ID,
+        qwen4_sampling_kwargs,
+        split_qwen4_response,
+    )
+
+    assert QWEN4_MODEL_ID == "Qwen/Qwen4-35B-A3B"
+    for _forbidden in ("[MOVE]", "[REMEMBER]", "[FLAG]", "[MARK]", "[TIP]", "SYSTEM_PROMPT_S2"):
+        assert _forbidden not in QWEN4_DIRECTION_SYSTEM_PROMPT, _forbidden
+    assert "qwen_prompts" not in (_root / "agent" / "modes.py").read_text()
+    _q_msgs = build_qwen4_direction_messages("img_obj", "Is the gold left or right?")
+    assert _q_msgs[0]["role"] == "system" and _q_msgs[1]["role"] == "user"
+    assert _q_msgs[1]["content"][0] == {"type": "image", "image": "img_obj"}
+    assert _q_msgs[1]["content"][1]["text"] == "Is the gold left or right?"
+
+    _sk_think = qwen4_sampling_kwargs("high", 4096)
+    assert _sk_think["temperature"] == 1.0 and _sk_think["top_p"] == 0.95 and _sk_think["top_k"] == 20
+    _sk_off = qwen4_sampling_kwargs("off", 1024)
+    assert _sk_off["temperature"] == 0.7 and _sk_off["top_p"] == 0.80 and _sk_off["top_k"] == 20
+    try:
+        qwen4_sampling_kwargs("invalid", 512)
+        raise AssertionError("invalid reasoning_effort did not raise")
+    except ValueError:
+        pass
+
+    _vocab = {1: "step ", 2: "check", 3: "Right.", 4: " <think> literal"}
+    _dec = lambda seq: "".join(_vocab.get(t, "") for t in seq)
+    _sp_norm = split_qwen4_response(
+        [1, 2, QWEN4_THINK_END_ID, 3, QWEN4_IM_END_ID, 4],
+        _dec, reasoning_effort="high", prompt_ended_with_think=True,
+    )
+    assert _sp_norm["thinking"] == "step check"
+    assert _sp_norm["answer"] == "Right."
+    assert not _sp_norm["truncated_thinking"]
+    assert _sp_norm["n_thinking_tokens"] == 2 and _sp_norm["n_answer_tokens"] == 1
+
+    _sp_skip = split_qwen4_response(
+        [QWEN4_THINK_END_ID, 3, QWEN4_IM_END_ID],
+        _dec, reasoning_effort="high", prompt_ended_with_think=True,
+    )
+    assert _sp_skip["thinking"] == "" and _sp_skip["answer"] == "Right."
+    assert not _sp_skip["truncated_thinking"]
+
+    _sp_trunc = split_qwen4_response(
+        [1, 2], _dec, reasoning_effort="high", prompt_ended_with_think=True,
+    )
+    assert _sp_trunc["truncated_thinking"] and _sp_trunc["answer"] == ""
+    assert _sp_trunc["thinking"] == "step check"
+
+    _sp_off = split_qwen4_response(
+        [3, 4, QWEN4_IM_END_ID], _dec, reasoning_effort="off", prompt_ended_with_think=False,
+    )
+    assert _sp_off["thinking"] == "" and "<think> literal" in _sp_off["answer"]
+    assert not _sp_off["truncated_thinking"]
+
+    _q4_nb = json.loads(
+        (_root / "notebooks" / "testing_llm_sense_of_direction_qwen4.ipynb").read_text()
+    )
+    _q4_code = "\n".join(
+        "".join(c["source"]) for c in _q4_nb["cells"] if c.get("cell_type") == "code"
+    )
+    assert "Qwen4DirectionProbe" in _q4_code
+    assert "SYSTEM_PROMPT_S2" not in _q4_code and "S1S2" not in _q4_code
     checks += 1
 
     return (
@@ -3110,7 +3181,7 @@ def t1_pure() -> str:
         "composition, openings backfill, leak scrubber, core-tip seed, "
         "step estimate, cosine floor, nams retrieval off, "
         "openings reconcile, lcb v6 compare, sports-learning mark, "
-        "family H mark-wall RL)"
+        "family H mark-wall RL, qwen4 direction)"
     )
 
 

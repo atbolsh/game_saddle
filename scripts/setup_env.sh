@@ -54,23 +54,22 @@ log "installing Python dependencies from ${REQ_FILE}"
 python -m pip install -r "${REQ_FILE}"
 
 # GLiNER 0.2.28 caps transformers<5.14. A resolver that honors that cap
-# downgrades the pin this branch needs (inkling2_loop, qwen3_5, gemma4
-# are all in 5.24.1; 5.8.0 is older and has no inkling2_loop). Put the
-# pin back. Auto-NER stays off.
+# downgrades the pin this branch needs (qwen4_moe, inkling2_loop, qwen3_5,
+# gemma4 are all in 5.26.0). Put the pin back. Auto-NER stays off.
 _transformers_ok() {
   python - <<'PY'
 from packaging.version import Version
 import transformers
 installed = Version(transformers.__version__)
-low, high = Version("5.24.1"), Version("5.25")
+low, high = Version("5.26.0"), Version("5.27")
 print("[setup-env] transformers %s" % transformers.__version__, flush=True)
 raise SystemExit(0 if low <= installed < high else 1)
 PY
 }
 log "checking the transformers pin"
 if ! _transformers_ok; then
-  log "transformers pin drifted; reinstalling transformers>=5.24.1,<5.25"
-  python -m pip install -U --force-reinstall 'transformers>=5.24.1,<5.25'
+  log "transformers pin drifted; reinstalling transformers>=5.26.0,<5.27"
+  python -m pip install -U --force-reinstall 'transformers>=5.26.0,<5.27'
   _transformers_ok
 fi
 
@@ -209,17 +208,18 @@ log "verifying analyst model dependencies import"
 python - <<'PY'
 import anthropic  # noqa: F401
 import openai  # noqa: F401
+import tiktoken  # noqa: F401
 import transformers
 from packaging.version import Version
 from transformers import AutoModelForMultimodalLM  # noqa: F401
 
 installed = Version(transformers.__version__)
-if not (Version("5.24.1") <= installed < Version("5.25")):
+if not (Version("5.26.0") <= installed < Version("5.27")):
     raise SystemExit(
-        "transformers %s is outside >=5.24.1,<5.25" % transformers.__version__
+        "transformers %s is outside >=5.26.0,<5.27" % transformers.__version__
     )
 print(
-    "[setup-env] openai, anthropic, AutoModelForMultimodalLM import OK "
+    "[setup-env] openai, anthropic, tiktoken, AutoModelForMultimodalLM import OK "
     "(transformers %s)." % transformers.__version__,
     flush=True,
 )
