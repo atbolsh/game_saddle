@@ -210,6 +210,7 @@ import anthropic  # noqa: F401
 import openai  # noqa: F401
 import tiktoken  # noqa: F401
 import transformers
+import xgrammar  # noqa: F401
 from packaging.version import Version
 from transformers import AutoModelForMultimodalLM  # noqa: F401
 
@@ -219,7 +220,7 @@ if not (Version("5.26.0") <= installed < Version("5.27")):
         "transformers %s is outside >=5.26.0,<5.27" % transformers.__version__
     )
 print(
-    "[setup-env] openai, anthropic, tiktoken, AutoModelForMultimodalLM import OK "
+    "[setup-env] openai, anthropic, tiktoken, xgrammar, AutoModelForMultimodalLM import OK "
     "(transformers %s)." % transformers.__version__,
     flush=True,
 )

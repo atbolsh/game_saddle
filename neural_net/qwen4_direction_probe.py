@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 QWEN4_MODEL_ID = "Qwen/Qwen4-35B-A3B"
 MIN_TRANSFORMERS_QWEN4 = "5.26.0"
-_INSTALL_HINT = f"pip install -U 'transformers>={MIN_TRANSFORMERS_QWEN4},<5.27' tiktoken"
+_INSTALL_HINT = f"pip install -U 'transformers>={MIN_TRANSFORMERS_QWEN4},<5.27' tiktoken xgrammar"
 
 QWEN4_REASONING_EFFORTS: tuple[str, ...] = ("high", "xhigh", "low", "off")
 DEFAULT_REASONING_EFFORT = "high"
@@ -175,13 +175,17 @@ def _check_qwen4_deps() -> str:
             f"{QWEN4_MODEL_ID} requires transformers >= {MIN_TRANSFORMERS_QWEN4}, "
             f"but {installed} is installed. Run: {_INSTALL_HINT}"
         )
-    try:
-        import tiktoken  # noqa: F401
-    except ImportError as exc:
+    missing: list[str] = []
+    for mod in ("tiktoken", "xgrammar"):
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(mod)
+    if missing:
         raise RuntimeError(
-            f"{QWEN4_MODEL_ID}'s reference tokenizer requires tiktoken. "
-            f"Run: {_INSTALL_HINT}"
-        ) from exc
+            f"{QWEN4_MODEL_ID}'s reference processor/tokenizer requires "
+            f"{', '.join(missing)}. Run: {_INSTALL_HINT}"
+        )
     return installed
 
 
