@@ -42,8 +42,9 @@ MARK_WALL_USER = (
     "Do nothing else."
 )
 
-DEFAULT_MARK_K = 16
-DEFAULT_MARK_PPO_EPOCHS = 2
+DEFAULT_MARK_K = 64
+DEFAULT_MARK_BATCH_SIZE = 8
+DEFAULT_MARK_PPO_EPOCHS = 1
 DEFAULT_MARK_CLIP_EPS = 0.2
 DEFAULT_MARK_KL_STOP = 0.03
 DEFAULT_MARK_EXPLORE_BETA = 0.25
@@ -51,9 +52,31 @@ DEFAULT_MARK_SIGMA_EXPLORE = 0.20
 DEFAULT_MARK_TIGHT_GAMMA = 0.05
 DEFAULT_MARK_SIGMA_TIGHT = 0.02
 DEFAULT_MARK_S_WEIGHT = 1.0
+DEFAULT_MARK_OOB_WEIGHT = 1.0
 DEFAULT_MARK_TEMPERATURE = 0.7
 DEFAULT_MARK_MAX_NEW_TOKENS = 64
 _BLOCKED_BOARD_TRIES = 400
+
+
+def compute_step_mix(
+    mix: dict[str, float],
+    mark_batch_size: int,
+) -> dict[str, float]:
+    """Step-level family sampling weights that preserve board-share ``mix``
+    when Family H consumes ``mark_batch_size`` boards per optimizer step."""
+    m = int(mark_batch_size)
+    if m < 1:
+        raise ValueError(f"mark_batch_size must be >= 1, got {m}")
+    if "H" not in mix or m == 1:
+        return dict(mix)
+    raw = {
+        key: (float(val) / float(m) if key == "H" else float(val))
+        for key, val in mix.items()
+    }
+    total = sum(raw.values())
+    if total <= 0.0:
+        raise ValueError("mixture weights must sum to a positive value")
+    return {key: val / total for key, val in raw.items()}
 
 
 def _back_rot(px: float, py: float, theta: float) -> tuple[float, float]:
@@ -322,10 +345,22 @@ def gaussian_kl_isotropic(
     mu_new: torch.Tensor,
     sigma_new: torch.Tensor,
 ) -> torch.Tensor:
-    """Analytical ``KL(N(mu_old, sigma_old^2 I_2) || N(mu_new, sigma_new^2 I_2))``."""
-    s0 = sigma_old.float().reshape(())
-    s1 = sigma_new.float().reshape(())
-    diff2 = (mu_old.float().reshape(2) - mu_new.float().reshape(2)).pow(2).sum()
+    """Analytical ``KL(N(mu_old, sigma_old^2 I_2) || N(mu_new, sigma_new^2 I_2))``.
+
+    Supports unbatched ``[2]`` / ``[1]`` (returning a scalar) and batched
+    ``[M, 2]`` / ``[M, 1]`` (returning ``[M]``).
+    """
+    if mu_old.dim() == 1:
+        s0 = sigma_old.float().reshape(())
+        s1 = sigma_new.float().reshape(())
+        diff2 = (mu_old.float().reshape(2) - mu_new.float().reshape(2)).pow(2).sum()
+        return 2.0 * torch.log(s1 / s0) + (2.0 * s0 * s0 + diff2) / (2.0 * s1 * s1) - 1.0
+    m = int(mu_old.shape[0])
+    s0 = sigma_old.float().reshape(m)
+    s1 = sigma_new.float().reshape(m)
+    diff2 = (
+        mu_old.float().reshape(m, 2) - mu_new.float().reshape(m, 2)
+    ).pow(2).sum(dim=-1)
     return 2.0 * torch.log(s1 / s0) + (2.0 * s0 * s0 + diff2) / (2.0 * s1 * s1) - 1.0
 
 
@@ -350,34 +385,65 @@ def mark_wall_ppo_step(
     tight_gamma: float = DEFAULT_MARK_TIGHT_GAMMA,
     sigma_tight: float = DEFAULT_MARK_SIGMA_TIGHT,
     s_weight: float = DEFAULT_MARK_S_WEIGHT,
+    oob_weight: float = DEFAULT_MARK_OOB_WEIGHT,
     cell_ce_weight: float = 0.5,
     clip_norm: float = 1.0,
     frozen_params: Sequence[torch.nn.Parameter] | None = None,
 ) -> dict[str, Any]:
-    """Run Localizer-only PPO/GRPO + failure-gated sigma + supervised ``s``
-    at the closing ``]`` token of ``[MARK]``.
+    """Run Localizer-only PPO/GRPO + decoupled two-sided sigma controller +
+    domain box penalty + supervised ``s`` at the closing ``]`` of ``[MARK]``.
 
-    ``grid`` is ``[1, 256, H]``, ``mark_query`` is ``[1, 1, H]`` (both
-    detached from the trunk). ``v_raw`` is ``[K, 2]`` unclamped samples from
-    ``N(mu_old, sigma_old^2 I_2)``; ``rewards`` is ``[K]`` in ``{0, 1}``.
+    Accepts either a single board (``grid [1, 256, H]``, ``mark_query [1, 1, H]``,
+    ``rewards [K]``, ``v_raw [K, 2]``, ``old_log_prob [K]``) or an ``M``-board
+    minibatch (``grid [M, 256, H]``, ``mark_query [M, 1, H]``, ``s_true [M, 2]``,
+    ``rewards [M, K]``, ``v_raw [M, K, 2]``, ``mu_old [M, 2]``,
+    ``sigma_old [M, 1]``, ``old_log_prob [M, K]``).
+
+    ``pg_loss`` uses exact Gaussian Natural Policy Gradient scaling
+    (``sigma_old^2``) with ``sig_cur.detach()`` inside ``v_log_prob`` so
+    sparse far-tail misses cannot inflate ``sigma`` and gradients wrt ``mu``
+    stay in ``[0, 1]`` coordinate units matching ``s_loss`` and Families A..E.
     """
-    k = int(v_raw.shape[0])
-    if k < 1 or int(rewards.shape[0]) != k or int(old_log_prob.shape[0]) != k:
-        raise ValueError("mark_wall_ppo_step: k-sized tensors do not match")
+    if grid.dim() != 3 or mark_query.dim() != 3:
+        raise ValueError(
+            f"mark_wall_ppo_step expects 3D grid/query, got "
+            f"{tuple(grid.shape)} and {tuple(mark_query.shape)}"
+        )
+    m = int(grid.shape[0])
+    if m < 1 or int(mark_query.shape[0]) != m or int(mark_query.shape[1]) != 1:
+        raise ValueError(
+            f"mark_wall_ppo_step batch mismatch: grid={tuple(grid.shape)} "
+            f"mark_query={tuple(mark_query.shape)}"
+        )
     device = next(localizer.parameters()).device
     grid_d = grid.detach().to(device=device)
     query_d = mark_query.detach().to(device=device)
-    s_target = s_true.detach().to(device=device, dtype=torch.float32).reshape(1, 2)
+    s_target = s_true.detach().to(device=device, dtype=torch.float32).reshape(m, 2)
     s_cell = cell_index(s_target)
     rew = rewards.detach().to(device=device, dtype=torch.float32)
     v_pts = v_raw.detach().to(device=device, dtype=torch.float32)
-    mu0 = mu_old.detach().to(device=device, dtype=torch.float32).reshape(2)
-    sig0 = sigma_old.detach().to(device=device, dtype=torch.float32).reshape(1)
     old_lp = old_log_prob.detach().to(device=device, dtype=torch.float32)
+    if m == 1 and rew.dim() == 1:
+        rew = rew.unsqueeze(0)
+    if m == 1 and v_pts.dim() == 2:
+        v_pts = v_pts.unsqueeze(0)
+    if m == 1 and old_lp.dim() == 1:
+        old_lp = old_lp.unsqueeze(0)
+    if rew.dim() != 2 or int(rew.shape[0]) != m:
+        raise ValueError(f"mark_wall_ppo_step rewards shape {tuple(rew.shape)} != ({m}, K)")
+    k = int(rew.shape[1])
+    if k < 1 or tuple(v_pts.shape) != (m, k, 2) or tuple(old_lp.shape) != (m, k):
+        raise ValueError(
+            f"mark_wall_ppo_step k-sized tensors do not match: "
+            f"rew={tuple(rew.shape)} v_raw={tuple(v_pts.shape)} old_lp={tuple(old_lp.shape)}"
+        )
+    mu0 = mu_old.detach().to(device=device, dtype=torch.float32).reshape(m, 2)
+    sig0 = sigma_old.detach().to(device=device, dtype=torch.float32).reshape(m, 1)
+    sig0_sq = sig0.reshape(m).pow(2)
 
-    win_rate = float(rew.mean().item())
-    mixed = 0.0 < win_rate < 1.0
-    adv = rew - win_rate
+    win_rates = rew.mean(dim=-1)
+    mixed = (win_rates > 0.0) & (win_rates < 1.0)
+    adv = rew - win_rates.unsqueeze(-1)
 
     log_sig_exp = math.log(float(sigma_explore))
     log_sig_tight = math.log(float(sigma_tight))
@@ -387,6 +453,7 @@ def mark_wall_ppo_step(
     last_pg = 0.0
     last_explore = 0.0
     last_tight = 0.0
+    last_oob = 0.0
     last_s = 0.0
     last_total = 0.0
     last_kl = 0.0
@@ -396,8 +463,8 @@ def mark_wall_ppo_step(
         optimizer.zero_grad(set_to_none=True)
         coords, cell_logits, v_std = localizer.forward_dist(grid_d, query_d)
         s_pred = coords[:, 0, 0:2]
-        mu_cur = coords[0, 0, 2:4]
-        sig_cur = v_std[0, 0]
+        mu_cur = coords[:, 0, 2:4]
+        sig_cur = v_std[:, 0, :]
 
         s_l2 = (s_pred - s_target).pow(2).mean()
         if bool((s_cell != -1).any()):
@@ -406,28 +473,44 @@ def mark_wall_ppo_step(
             s_ce = s_l2.new_zeros(())
         s_loss = s_l2 + float(cell_ce_weight) * s_ce
 
-        if mixed:
-            new_lp = v_log_prob(v_pts, mu_cur.expand(k, 2), sig_cur.expand(k, 1))
+        if bool(mixed.any()):
+            new_lp = v_log_prob(
+                v_pts,
+                mu_cur.unsqueeze(1).expand(m, k, 2),
+                sig_cur.detach().unsqueeze(1).expand(m, k, 1),
+            )
             ratio = torch.exp((new_lp - old_lp).clamp(min=-20.0, max=20.0))
             surr1 = ratio * adv
             surr2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps)) * adv
-            pg_loss = -torch.minimum(surr1, surr2).mean()
+            per_board_pg = -torch.minimum(surr1, surr2).mean(dim=-1) * sig0_sq
+            pg_loss = torch.where(
+                mixed, per_board_pg, per_board_pg.new_zeros(()),
+            ).mean()
         else:
             pg_loss = s_l2.new_zeros(())
 
-        log_sig = torch.log(sig_cur)
+        log_sig = torch.log(sig_cur).reshape(m)
         explore_loss = (
             float(explore_beta)
-            * (1.0 - win_rate)
-            * F.relu(log_sig_exp - log_sig).pow(2).mean()
-        )
+            * (1.0 - win_rates)
+            * (log_sig - log_sig_exp).pow(2)
+        ).mean()
         tight_loss = (
             float(tight_gamma)
-            * win_rate
-            * F.relu(log_sig - log_sig_tight).pow(2).mean()
-        )
+            * win_rates
+            * (log_sig - log_sig_tight).pow(2)
+        ).mean()
+        oob_loss = (
+            F.relu(-mu_cur).pow(2) + F.relu(mu_cur - 1.0).pow(2)
+        ).sum(dim=-1).mean()
 
-        total_loss = pg_loss + explore_loss + tight_loss + float(s_weight) * s_loss
+        total_loss = (
+            pg_loss
+            + explore_loss
+            + tight_loss
+            + float(oob_weight) * oob_loss
+            + float(s_weight) * s_loss
+        )
         if not torch.isfinite(total_loss):
             raise RuntimeError(f"mark_wall_ppo_step produced non-finite loss: {total_loss}")
         total_loss.backward()
@@ -445,39 +528,57 @@ def mark_wall_ppo_step(
         last_pg = float(pg_loss.detach().item())
         last_explore = float(explore_loss.detach().item())
         last_tight = float(tight_loss.detach().item())
+        last_oob = float(oob_loss.detach().item())
         last_s = float(s_loss.detach().item())
         last_total = float(total_loss.detach().item())
         last_gn = gn
 
         with torch.no_grad():
             coords_post, _logits_post, v_std_post = localizer.forward_dist(grid_d, query_d)
-            mu_post = coords_post[0, 0, 2:4]
-            sig_post = v_std_post[0, 0]
-            last_kl = float(gaussian_kl_isotropic(mu0, sig0, mu_post, sig_post).item())
+            mu_post = coords_post[:, 0, 2:4]
+            sig_post = v_std_post[:, 0, :]
+            last_kl = float(
+                gaussian_kl_isotropic(mu0, sig0, mu_post, sig_post).mean().item()
+            )
         if last_kl > float(kl_stop):
             break
 
     with torch.no_grad():
         coords_final, _logits_final, v_std_final = localizer.forward_dist(grid_d, query_d)
-        s_final = [round(float(v), 6) for v in coords_final[0, 0, 0:2].cpu().tolist()]
-        mu_final = [round(float(v), 6) for v in coords_final[0, 0, 2:4].cpu().tolist()]
-        sig_final = round(float(v_std_final[0, 0, 0].cpu().item()), 6)
-        s_err = float(math.hypot(
-            s_final[0] - float(s_target[0, 0].item()),
-            s_final[1] - float(s_target[0, 1].item()),
-        ))
+        s_rows = coords_final[:, 0, 0:2].cpu().tolist()
+        mu_rows = coords_final[:, 0, 2:4].cpu().tolist()
+        sig_rows = v_std_final[:, 0, 0].cpu().tolist()
+        s_true_rows = s_target.cpu().tolist()
+        s_pred_list = [[round(float(v), 6) for v in row] for row in s_rows]
+        mu_after_list = [[round(float(v), 6) for v in row] for row in mu_rows]
+        sigma_after_list = [round(float(v), 6) for v in sig_rows]
+        s_err_list = [
+            round(float(math.hypot(p[0] - t[0], p[1] - t[1])), 6)
+            for p, t in zip(s_pred_list, s_true_rows)
+        ]
 
+    mean_sigma = round(sum(sigma_after_list) / m, 6)
+    mean_s_err = round(sum(s_err_list) / m, 6)
     return {
         "pg_loss": last_pg,
         "explore_loss": last_explore,
         "tight_loss": last_tight,
+        "oob_loss": last_oob,
         "s_loss": last_s,
         "total_loss": last_total,
         "kl": last_kl,
         "ppo_epochs_run": epochs_run,
         "grad_norm_localizer": last_gn,
-        "sigma_after": sig_final,
-        "mu_after": mu_final,
-        "s_pred": s_final,
-        "s_err": round(s_err, 6),
+        "batch_size": m,
+        "sigma_after": sigma_after_list[0] if m == 1 else mean_sigma,
+        "mu_after": mu_after_list[0] if m == 1 else [
+            round(sum(pt[0] for pt in mu_after_list) / m, 6),
+            round(sum(pt[1] for pt in mu_after_list) / m, 6),
+        ],
+        "s_pred": s_pred_list[0],
+        "s_err": mean_s_err,
+        "sigma_after_list": sigma_after_list,
+        "mu_after_list": mu_after_list,
+        "s_pred_list": s_pred_list,
+        "s_err_list": s_err_list,
     }

@@ -2748,6 +2748,9 @@ def t1_pure() -> str:
     from neural_net.localizer import (
         DEFAULT_V_STD,
         GRID_CELLS,
+        MAX_COORD_OFFSET,
+        MAX_V_STD,
+        MIN_V_STD,
         Localizer,
         sample_v,
         v_log_prob,
@@ -2788,6 +2791,38 @@ def t1_pure() -> str:
     assert torch.allclose(
         _vstd, torch.full_like(_vstd, DEFAULT_V_STD), atol=1e-6,
     ), _vstd
+    assert MAX_V_STD == 0.25 and MAX_COORD_OFFSET == 0.25
+
+    # Smooth tanh offset bound keeps coords well inside CoordEmbedder [-1, 2]
+    _loc_bound = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    with torch.no_grad():
+        _loc_bound.offset[0].bias.fill_(100.0)
+        _loc_bound.offset[1].bias.fill_(-100.0)
+    _cb, _, _ = _loc_bound.forward_dist(_grid, _query)
+    assert float(_cb.min()) > -MAX_COORD_OFFSET - 1e-5, float(_cb.min())
+    assert float(_cb.max()) < 1.0 + MAX_COORD_OFFSET + 1e-5, float(_cb.max())
+
+    # Smooth sigmoid v_std stays inside [MIN_V_STD, MAX_V_STD] and keeps non-zero grad
+    for _raw_b in (8.0, -8.0):
+        _loc_bound.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            _loc_bound.v_std_head[-1].weight.zero_()
+            _loc_bound.v_std_head[-1].bias.fill_(_raw_b)
+        _, _, _sb = _loc_bound.forward_dist(_grid, _query)
+        assert float(_sb.min()) > MIN_V_STD and float(_sb.max()) < MAX_V_STD
+        _sb.mean().backward()
+        _bgrad = _loc_bound.v_std_head[-1].bias.grad
+        assert _bgrad is not None and float(_bgrad.abs().item()) > 0.0
+    for _raw_ext in (50.0, -50.0):
+        with torch.no_grad():
+            _loc_bound.v_std_head[-1].bias.fill_(_raw_ext)
+        _, _, _sext = _loc_bound.forward_dist(_grid, _query)
+        assert torch.isfinite(_sext).all()
+        assert float(_sext.min()) >= MIN_V_STD - 1e-7
+        assert float(_sext.max()) <= MAX_V_STD + 1e-7
 
     _gen = torch.Generator().manual_seed(0)
     _sampled, _lp = sample_v(_coords3, _vstd, generator=_gen)
@@ -2989,7 +3024,11 @@ def t1_pure() -> str:
 
     # ---- Family H (mark_wall): visibility, blocked board, Localizer-only PPO, mix
     from neural_net.mark_wall import (
+        DEFAULT_MARK_BATCH_SIZE,
+        DEFAULT_MARK_K,
+        DEFAULT_MARK_PPO_EPOCHS,
         MARK_WALL_USER,
+        compute_step_mix,
         gaussian_kl_isotropic,
         has_valid_waypoint,
         mark_wall_ppo_step,
@@ -2999,6 +3038,10 @@ def t1_pure() -> str:
         waypoint_reward,
     )
     from neural_net.s2_families import default_mix, parse_mix
+
+    assert DEFAULT_MARK_K == 64
+    assert DEFAULT_MARK_BATCH_SIZE == 8
+    assert DEFAULT_MARK_PPO_EPOCHS == 1
 
     assert MARK_WALL_USER == (
         "Since you can't reach the gold directly, try to use the [MARK] tool "
@@ -3088,16 +3131,128 @@ def t1_pure() -> str:
     assert _out_mix["mu_after"][1] > float(_mu1[1].item())
     assert _dummy_lora.grad is None
 
-    # Family weights: G=0, H=0.50, A..F proportional
+    # Batched M=4, K=64 step: shapes, detached sigma from pg_loss, two-sided pull-back,
+    # all-1 tightening, and OOB domain penalty
+    _mw_loc_b = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    _mw_b_body = [p for n, p in _mw_loc_b.named_parameters() if not n.startswith("v_std_head.")]
+    _mw_b_std = [p for n, p in _mw_loc_b.named_parameters() if n.startswith("v_std_head.")]
+    _mw_b_opt = torch.optim.AdamW([
+        {"params": _mw_b_body, "lr": 1e-3, "weight_decay": 0.01},
+        {"params": _mw_b_std, "lr": 5e-3, "weight_decay": 0.0},
+    ])
+    _bg_grid = torch.randn(4, GRID_CELLS, 16)
+    _bg_q = torch.randn(4, 1, 16)
+    _bg_s = torch.tensor([[0.2, 0.8], [0.8, 0.2], [0.3, 0.3], [0.7, 0.7]])
+
+    # 1) pg_loss alone does not move v_std_head (sigma detached inside v_log_prob)
+    with torch.no_grad():
+        _bc0, _, _bsig0 = _mw_loc_b.forward_dist(_bg_grid, _bg_q)
+        _bmu0 = _bc0[:, 0, 2:4].clone()
+        _bs0 = _bsig0[:, 0, :].clone()
+        _bv0 = _bmu0.unsqueeze(1) + torch.randn(4, 64, 2) * _bs0.unsqueeze(1)
+        _blp0 = v_log_prob(_bv0, _bmu0.unsqueeze(1).expand(4, 64, 2), _bs0.unsqueeze(1).expand(4, 64, 1))
+        _br0 = torch.cat((torch.ones(4, 16), torch.zeros(4, 48)), dim=1)
+        _std_w_before = [p.detach().clone() for p in _mw_b_std]
+    _out_pg_only = mark_wall_ppo_step(
+        _mw_loc_b, _mw_b_opt, _mw_b_body + _mw_b_std,
+        grid=_bg_grid, mark_query=_bg_q, s_true=_bg_s,
+        rewards=_br0, v_raw=_bv0, mu_old=_bmu0, sigma_old=_bs0, old_log_prob=_blp0,
+        ppo_epochs=1, explore_beta=0.0, tight_gamma=0.0, s_weight=0.0, oob_weight=0.0,
+        frozen_params=[_dummy_lora],
+    )
+    assert _out_pg_only["batch_size"] == 4
+    assert len(_out_pg_only["sigma_after_list"]) == 4
+    assert len(_out_pg_only["mu_after_list"]) == 4
+    for _p_old, _p_new in zip(_std_w_before, _mw_b_std):
+        assert torch.equal(_p_old, _p_new.detach()), "pg_loss leaked grad into v_std_head"
+
+    # 2) Two-sided L_sigma pulls sigma DOWN toward sigma_explore when above 0.20 on all-0
+    with torch.no_grad():
+        _mw_loc_b.v_std_head[-1].weight.zero_()
+        _mw_loc_b.v_std_head[-1].bias.fill_(3.5)
+        _bc1, _, _bsig1 = _mw_loc_b.forward_dist(_bg_grid, _bg_q)
+        _bmu1 = _bc1[:, 0, 2:4].clone()
+        _bs1 = _bsig1[:, 0, :].clone()
+        _sig_hi = float(_bs1.mean().item())
+        assert _sig_hi > 0.21, _sig_hi
+        _bv1 = _bmu1.unsqueeze(1) + torch.randn(4, 64, 2) * _bs1.unsqueeze(1)
+        _blp1 = v_log_prob(_bv1, _bmu1.unsqueeze(1).expand(4, 64, 2), _bs1.unsqueeze(1).expand(4, 64, 1))
+    _out_pullback = mark_wall_ppo_step(
+        _mw_loc_b, _mw_b_opt, _mw_b_body + _mw_b_std,
+        grid=_bg_grid, mark_query=_bg_q, s_true=_bg_s,
+        rewards=torch.zeros(4, 64), v_raw=_bv1, mu_old=_bmu1, sigma_old=_bs1, old_log_prob=_blp1,
+        ppo_epochs=1, sigma_explore=0.20, frozen_params=[_dummy_lora],
+    )
+    assert _out_pullback["sigma_after"] < _sig_hi, (_out_pullback["sigma_after"], _sig_hi)
+
+    # 3) All-1 batch tightens sigma toward sigma_tight
+    with torch.no_grad():
+        _bc2, _, _bsig2 = _mw_loc_b.forward_dist(_bg_grid, _bg_q)
+        _bmu2 = _bc2[:, 0, 2:4].clone()
+        _bs2 = _bsig2[:, 0, :].clone()
+        _sig_pre_tight = float(_bs2.mean().item())
+        _bv2 = _bmu2.unsqueeze(1) + torch.randn(4, 64, 2) * _bs2.unsqueeze(1)
+        _blp2 = v_log_prob(_bv2, _bmu2.unsqueeze(1).expand(4, 64, 2), _bs2.unsqueeze(1).expand(4, 64, 1))
+    _out_tight = mark_wall_ppo_step(
+        _mw_loc_b, _mw_b_opt, _mw_b_body + _mw_b_std,
+        grid=_bg_grid, mark_query=_bg_q, s_true=_bg_s,
+        rewards=torch.ones(4, 64), v_raw=_bv2, mu_old=_bmu2, sigma_old=_bs2, old_log_prob=_blp2,
+        ppo_epochs=1, frozen_params=[_dummy_lora],
+    )
+    assert _out_tight["sigma_after"] < _sig_pre_tight
+
+    # 4) OOB penalty pulls mu back toward [0, 1]^2 when mu exceeds [0, 1]
+    _oob_loc = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    with torch.no_grad():
+        for _p in _oob_loc.parameters():
+            _p.zero_()
+        # Make refine an identity residual and attend head 1 to top-right cell (0.96875, 0.96875)
+        _oob_loc.in_proj.weight[0, 16] = 10.0
+        _oob_loc.in_proj.weight[0, 17] = 10.0
+        _oob_loc.q_proj.bias[8] = 10.0
+        _oob_loc.offset[1].bias.fill_(0.5)
+        _bc3, _, _bsig3 = _oob_loc.forward_dist(_bg_grid, _bg_q)
+        _bmu3 = _bc3[:, 0, 2:4].clone()
+        _bs3 = _bsig3[:, 0, :].clone()
+        assert float(_bmu3.min()) > 1.05, float(_bmu3.min())
+        _bv3 = _bmu3.unsqueeze(1) + torch.randn(4, 64, 2) * _bs3.unsqueeze(1)
+        _blp3 = v_log_prob(_bv3, _bmu3.unsqueeze(1).expand(4, 64, 2), _bs3.unsqueeze(1).expand(4, 64, 1))
+    _oob_params = list(_oob_loc.parameters())
+    _oob_opt = torch.optim.AdamW(_oob_params, lr=1e-2)
+    _out_oob = mark_wall_ppo_step(
+        _oob_loc, _oob_opt, _oob_params,
+        grid=_bg_grid, mark_query=_bg_q, s_true=_bg_s,
+        rewards=torch.zeros(4, 64), v_raw=_bv3, mu_old=_bmu3, sigma_old=_bs3, old_log_prob=_blp3,
+        ppo_epochs=1, explore_beta=0.0, tight_gamma=0.0, s_weight=0.0, oob_weight=1.0,
+        frozen_params=[_dummy_lora],
+    )
+    assert _out_oob["oob_loss"] > 0.0
+    _mu3_after_mean = sum(x + y for x, y in _out_oob["mu_after_list"]) / 8.0
+    assert _mu3_after_mean < float(_bmu3.mean().item())
+
+    # Family weights: G=0, H=0.50, A..F proportional; step_mix preserves exact board share
     _dm = default_mix()
     assert _dm["G"] == 0.0 and _dm["H"] == 0.50
     assert abs(sum(_dm.values()) - 1.0) < 1e-9
     assert _dm["A"] == 0.10 and _dm["B"] == 0.10 and _dm["C"] == 0.10
     assert _dm["D"] == 0.075 and _dm["E"] == 0.075 and _dm["F"] == 0.05
+    _sm = compute_step_mix(_dm, 8)
+    _exp_h = _sm["H"] * 8.0
+    _exp_other = sum(v for k, v in _sm.items() if k != "H")
+    assert abs(_exp_h / (_exp_h + _exp_other) - 0.50) < 1e-9
     _pm = parse_mix(None)
     assert "G" not in _pm and abs(_pm["H"] - 0.50) < 1e-9
     _pm_sub = parse_mix("H=0.7,C=0.3,A=0,B=0,D=0,E=0,F=0")
     assert set(_pm_sub) == {"C", "H"} and abs(_pm_sub["H"] - 0.7) < 1e-9
+    _sm_sub = compute_step_mix(_pm_sub, 8)
+    _exp_h_sub = _sm_sub["H"] * 8.0
+    assert abs(_exp_h_sub / (_exp_h_sub + _sm_sub["C"]) - 0.7) < 1e-9
     _wt_src = (_root / "neural_net" / "s2_weekend_train.py").read_text()
     assert "adapter_dir=gemma" in _wt_src
     checks += 1

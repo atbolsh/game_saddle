@@ -63,17 +63,20 @@ from neural_net.localizer import (
     v_log_prob,
 )
 from neural_net.mark_wall import (
+    DEFAULT_MARK_BATCH_SIZE,
     DEFAULT_MARK_CLIP_EPS,
     DEFAULT_MARK_EXPLORE_BETA,
     DEFAULT_MARK_K,
     DEFAULT_MARK_KL_STOP,
     DEFAULT_MARK_MAX_NEW_TOKENS,
+    DEFAULT_MARK_OOB_WEIGHT,
     DEFAULT_MARK_PPO_EPOCHS,
     DEFAULT_MARK_S_WEIGHT,
     DEFAULT_MARK_SIGMA_EXPLORE,
     DEFAULT_MARK_SIGMA_TIGHT,
     DEFAULT_MARK_TEMPERATURE,
     DEFAULT_MARK_TIGHT_GAMMA,
+    compute_step_mix,
     mark_wall_ppo_step,
     rollout_mark_wall,
     waypoint_reward,
@@ -251,6 +254,10 @@ class WeekendTrainer(Trainer):
             total = sum(kept.values())
             self.mix = {key: val / total for key, val in kept.items()}
             logger.info("--freeze-lora dropped LoRA-only family F; mix=%s", self.mix)
+        self.mark_batch_size = int(
+            getattr(args, "mark_batch_size", DEFAULT_MARK_BATCH_SIZE)
+        )
+        self.step_mix = compute_step_mix(self.mix, self.mark_batch_size)
         self.localizer: Localizer | None = None
         self.tap: LayerTap | None = None
         self.holdout: list[TrainingExample] = []
@@ -270,6 +277,7 @@ class WeekendTrainer(Trainer):
         self._win_n: dict[str, int] = {}
         self._grid: torch.Tensor | None = None
         self._h_attempts = 0
+        self._h_batches = 0
         self._mark_gen: torch.Generator | None = None
         self._mark_log_path: Path | None = None
 
@@ -356,10 +364,12 @@ class WeekendTrainer(Trainer):
             self.model.train()
         self.localizer.train()
         logger.info(
-            "loaded %s | mix %s | freeze_lora=%s lora lr %.3g localizer lr %.3g "
-            "v_std lr %.3g | holdout %d anchors %d",
+            "loaded %s | board_mix %s | step_mix %s | H_batch=%d | freeze_lora=%s "
+            "lora lr %.3g localizer lr %.3g v_std lr %.3g | holdout %d anchors %d",
             self.start_dir,
             " ".join(f"{key}={self.mix[key]:.3f}" for key in self.mix),
+            " ".join(f"{key}={self.step_mix[key]:.3f}" for key in self.step_mix),
+            self.mark_batch_size,
             self.freeze_lora,
             0.0 if self.freeze_lora else self.args.lr,
             self.args.localizer_lr,
@@ -612,7 +622,7 @@ class WeekendTrainer(Trainer):
         roll = self.rng.random()
         acc = 0.0
         chosen: str | None = None
-        for key, weight in self.mix.items():
+        for key, weight in self.step_mix.items():
             chosen = key
             acc += weight
             if roll < acc:
@@ -1071,10 +1081,10 @@ class WeekendTrainer(Trainer):
             os.fsync(handle.fileno())
 
     def _mark_wall_step(self) -> bool:
-        """One Family H step: 1 sealed 1-gold blocked board, 1 text sample,
-        Localizer-only PPO/GRPO + failure-gated sigma + supervised ``s`` at
-        the closing ``]`` of ``[MARK]``. Returns False when no ``[MARK]``
-        was emitted (caller continues with zero optimizer step)."""
+        """One on-policy Family H minibatch step: collect ``mark_batch_size``
+        sealed 1-gold blocked boards (each with 1 text rollout and ``K`` draws),
+        then run one batched Localizer-only PPO/GRPO update at the closing ``]``
+        of ``[MARK]``. Returns False only if zero boards emitted ``[MARK]``."""
         assert (
             self.model is not None and self.localizer is not None
             and self.tap is not None and self.embedder is not None
@@ -1082,91 +1092,151 @@ class WeekendTrainer(Trainer):
             and self.tmp is not None and self.opt_loc is not None
             and self.sched_loc is not None and self._mark_gen is not None
         )
-        self._h_attempts += 1
-        h_step = self._h_attempts
+        target_m = max(1, int(self.mark_batch_size))
+        max_attempts = max(target_m, 2 * target_m)
+        k = int(self.args.mark_k)
         self.vram.set_stage("mark_wall")
-        path, settings, messages = build_mark_wall_messages(
-            self.rng, self.tmp, self.step, tag=f"train_mw_{h_step}",
-        )
+
+        collected: list[dict[str, Any]] = []
+        last_prompt_len = 0
         try:
             self.model.eval()
             self.localizer.eval()
             self._use_cache(True)
-            self._discard_tap()
-            inputs = _encode_prompt(self, messages)
-            prompt_len = int(inputs["input_ids"].shape[1])
-            self._heartbeat("mark_wall", "rollout", 1, prompt_len)
-            roll = rollout_mark_wall(
-                self.model,
-                self.tap,
-                self.localizer,
-                self.embedder,
-                inputs,
-                tokenizer=self.collator.tokenizer,
-                terminator=int(self.terminator),
-                temperature=float(self.args.mark_temperature),
-                max_new_tokens=int(self.args.mark_max_new_tokens),
-                generator=self._mark_gen,
-            )
-            if not roll["emitted_mark"] or roll["mark_query"] is None:
-                self._win_sum["H_mark_rate"] = self._win_sum.get("H_mark_rate", 0.0)
-                self._win_n["H_mark_rate"] = self._win_n.get("H_mark_rate", 0) + 1
-                self._append_mark_wall_log({
-                    "step": self.step,
+            for _attempt in range(max_attempts):
+                if len(collected) >= target_m:
+                    break
+                if self._stop:
+                    return False
+                self._h_attempts += 1
+                h_step = self._h_attempts
+                path, settings, messages = build_mark_wall_messages(
+                    self.rng, self.tmp, self.step, tag=f"train_mw_{h_step}",
+                )
+                try:
+                    self._discard_tap()
+                    inputs = _encode_prompt(self, messages)
+                    last_prompt_len = int(inputs["input_ids"].shape[1])
+                    self._heartbeat(
+                        "mark_wall",
+                        f"rollout_{len(collected) + 1}/{target_m}",
+                        1,
+                        last_prompt_len,
+                    )
+                    roll = rollout_mark_wall(
+                        self.model,
+                        self.tap,
+                        self.localizer,
+                        self.embedder,
+                        inputs,
+                        tokenizer=self.collator.tokenizer,
+                        terminator=int(self.terminator),
+                        temperature=float(self.args.mark_temperature),
+                        max_new_tokens=int(self.args.mark_max_new_tokens),
+                        generator=self._mark_gen,
+                    )
+                finally:
+                    self.embedder.clear_pending()
+                    path.unlink(missing_ok=True)
+
+                if not roll["emitted_mark"] or roll["mark_query"] is None:
+                    self._win_sum["H_mark_rate"] = self._win_sum.get("H_mark_rate", 0.0)
+                    self._win_n["H_mark_rate"] = self._win_n.get("H_mark_rate", 0) + 1
+                    self._append_mark_wall_log({
+                        "step": self.step,
+                        "h_step": h_step,
+                        "t": round(time.time(), 3),
+                        "emitted_mark": False,
+                        "n_reply_tokens": int(roll["n_tokens"]),
+                        "reply": roll["text"],
+                    })
+                    continue
+
+                agent = (float(settings["agent_x"]), float(settings["agent_y"]))
+                gold = (float(settings["gold"][0][0]), float(settings["gold"][0][1]))
+                walls = settings["walls"]
+                interior_wall = [float(x) for x in walls[-1]]
+                grid = roll["grid"]
+                mark_query = roll["mark_query"]
+
+                with torch.no_grad():
+                    coords_old, _logits_old, v_std_old = self.localizer.forward_dist(
+                        grid, mark_query,
+                    )
+                    mu_old = coords_old[0, 0, 2:4].detach()
+                    sigma_old = v_std_old[0, 0].detach()
+                    noise = torch.randn(
+                        (k, 2),
+                        device=mu_old.device, dtype=torch.float32,
+                        generator=self._mark_gen,
+                    )
+                    v_raw = mu_old.unsqueeze(0) + sigma_old.unsqueeze(0) * noise
+                    old_log_prob = v_log_prob(
+                        v_raw, mu_old.expand(k, 2), sigma_old.expand(k, 1),
+                    )
+
+                v_pts_cpu = v_raw.detach().cpu().tolist()
+                rew_list = [waypoint_reward(pt, agent, gold, walls) for pt in v_pts_cpu]
+                rewards = torch.tensor(
+                    rew_list, dtype=torch.float32, device=mu_old.device,
+                )
+                n_wins = int(sum(1 for r in rew_list if r > 0.5))
+                win_rate = float(n_wins) / float(k)
+                mu_before = [round(float(v), 6) for v in mu_old.cpu().tolist()]
+                sigma_before = round(float(sigma_old.cpu().item()), 6)
+                mu_win = waypoint_reward(mu_before, agent, gold, walls) > 0.5
+
+                collected.append({
                     "h_step": h_step,
-                    "t": round(time.time(), 3),
-                    "emitted_mark": False,
-                    "n_reply_tokens": int(roll["n_tokens"]),
+                    "n_tokens": int(roll["n_tokens"]),
                     "reply": roll["text"],
+                    "agent": agent,
+                    "gold": gold,
+                    "walls": walls,
+                    "interior_wall": interior_wall,
+                    "grid": grid,
+                    "mark_query": mark_query,
+                    "mu_old": mu_old,
+                    "sigma_old": sigma_old,
+                    "v_raw": v_raw,
+                    "old_log_prob": old_log_prob,
+                    "rewards": rewards,
+                    "n_wins": n_wins,
+                    "win_rate": win_rate,
+                    "mu_before": mu_before,
+                    "sigma_before": sigma_before,
+                    "mu_win": mu_win,
                 })
+
+            if not collected:
                 return False
 
-            agent = (float(settings["agent_x"]), float(settings["agent_y"]))
-            gold = (float(settings["gold"][0][0]), float(settings["gold"][0][1]))
-            walls = settings["walls"]
-            interior_wall = [float(x) for x in walls[-1]]
-            grid = roll["grid"]
-            mark_query = roll["mark_query"]
+            m_got = len(collected)
+            grids = torch.cat([c["grid"] for c in collected], dim=0)
+            queries = torch.cat([c["mark_query"] for c in collected], dim=0)
+            s_trues = torch.tensor(
+                [c["agent"] for c in collected],
+                dtype=torch.float32, device=self.device,
+            )
+            rewards_t = torch.stack([c["rewards"] for c in collected], dim=0)
+            v_raw_t = torch.stack([c["v_raw"] for c in collected], dim=0)
+            mu_old_t = torch.stack([c["mu_old"] for c in collected], dim=0)
+            sigma_old_t = torch.stack([c["sigma_old"] for c in collected], dim=0)
+            old_lp_t = torch.stack([c["old_log_prob"] for c in collected], dim=0)
 
-            with torch.no_grad():
-                coords_old, _logits_old, v_std_old = self.localizer.forward_dist(
-                    grid, mark_query,
-                )
-                mu_old = coords_old[0, 0, 2:4].detach()
-                sigma_old = v_std_old[0, 0].detach()
-                k = int(self.args.mark_k)
-                noise = torch.randn(
-                    (k, 2),
-                    device=mu_old.device, dtype=torch.float32,
-                    generator=self._mark_gen,
-                )
-                v_raw = mu_old.unsqueeze(0) + sigma_old.unsqueeze(0) * noise
-                old_log_prob = v_log_prob(
-                    v_raw, mu_old.expand(k, 2), sigma_old.expand(k, 1),
-                )
-
-            v_pts_cpu = v_raw.detach().cpu().tolist()
-            rew_list = [waypoint_reward(pt, agent, gold, walls) for pt in v_pts_cpu]
-            rewards = torch.tensor(rew_list, dtype=torch.float32, device=mu_old.device)
-            n_wins = int(sum(1 for r in rew_list if r > 0.5))
-            win_rate = float(n_wins) / float(k)
-            mu_before = [round(float(v), 6) for v in mu_old.cpu().tolist()]
-            sigma_before = round(float(sigma_old.cpu().item()), 6)
-            mu_win = waypoint_reward(mu_before, agent, gold, walls) > 0.5
-
-            self._heartbeat("mark_wall", "ppo", k, prompt_len)
+            self._heartbeat("mark_wall", "ppo", m_got * k, last_prompt_len)
             metrics = mark_wall_ppo_step(
                 self.localizer,
                 self.opt_loc,
                 self._loc_params,
-                grid=grid,
-                mark_query=mark_query,
-                s_true=torch.tensor(agent, dtype=torch.float32, device=mu_old.device),
-                rewards=rewards,
-                v_raw=v_raw,
-                mu_old=mu_old,
-                sigma_old=sigma_old,
-                old_log_prob=old_log_prob,
+                grid=grids,
+                mark_query=queries,
+                s_true=s_trues,
+                rewards=rewards_t,
+                v_raw=v_raw_t,
+                mu_old=mu_old_t,
+                sigma_old=sigma_old_t,
+                old_log_prob=old_lp_t,
                 ppo_epochs=int(self.args.mark_ppo_epochs),
                 clip_eps=float(self.args.mark_clip_eps),
                 kl_stop=float(self.args.mark_kl_stop),
@@ -1175,58 +1245,73 @@ class WeekendTrainer(Trainer):
                 tight_gamma=float(self.args.mark_tight_gamma),
                 sigma_tight=float(self.args.mark_sigma_tight),
                 s_weight=float(self.args.mark_s_weight),
+                oob_weight=float(self.args.mark_oob_weight),
                 cell_ce_weight=float(self.args.cell_ce_weight),
                 clip_norm=float(self.args.localizer_clip),
                 frozen_params=self._lora_params,
             )
             self.sched_loc.step()
             self.step += 1
+            self._h_batches += 1
 
             loc_lrs = self.sched_loc.get_last_lr()
             loc_lr = float(loc_lrs[0])
             v_std_lr = float(loc_lrs[1]) if len(loc_lrs) > 1 else loc_lr
-            mu_after_win = waypoint_reward(metrics["mu_after"], agent, gold, walls) > 0.5
-            self._append_mark_wall_log({
-                "step": self.step,
-                "h_step": h_step,
-                "t": round(time.time(), 3),
-                "emitted_mark": True,
-                "n_reply_tokens": int(roll["n_tokens"]),
-                "reply": roll["text"],
-                "sigma_before": sigma_before,
-                "sigma_after": metrics["sigma_after"],
-                "mu_before": mu_before,
-                "mu_after": metrics["mu_after"],
-                "mu_win": mu_win,
-                "mu_after_win": mu_after_win,
-                "win_rate": round(win_rate, 6),
-                "n_wins": n_wins,
-                "k": k,
-                "s_pred": metrics["s_pred"],
-                "s_true": [round(agent[0], 6), round(agent[1], 6)],
-                "s_err": metrics["s_err"],
-                "pg_loss": round(metrics["pg_loss"], 6),
-                "explore_loss": round(metrics["explore_loss"], 6),
-                "tight_loss": round(metrics["tight_loss"], 6),
-                "s_loss": round(metrics["s_loss"], 6),
-                "total_loss": round(metrics["total_loss"], 6),
-                "kl": round(metrics["kl"], 6),
-                "ppo_epochs_run": int(metrics["ppo_epochs_run"]),
-                "grad_norm_localizer": round(metrics["grad_norm_localizer"], 6),
-                "localizer_lr": loc_lr,
-                "v_std_lr": v_std_lr,
-                "agent_xy": [round(agent[0], 6), round(agent[1], 6)],
-                "gold_xy": [round(gold[0], 6), round(gold[1], 6)],
-                "interior_wall": [round(v, 6) for v in interior_wall],
-            })
+            now = round(time.time(), 3)
+            for idx, item in enumerate(collected):
+                mu_after_i = metrics["mu_after_list"][idx]
+                mu_after_win = waypoint_reward(
+                    mu_after_i, item["agent"], item["gold"], item["walls"],
+                ) > 0.5
+                self._append_mark_wall_log({
+                    "step": self.step,
+                    "batch_id": self._h_batches,
+                    "batch_size": m_got,
+                    "h_step": item["h_step"],
+                    "t": now,
+                    "emitted_mark": True,
+                    "n_reply_tokens": item["n_tokens"],
+                    "reply": item["reply"],
+                    "sigma_before": item["sigma_before"],
+                    "sigma_after": metrics["sigma_after_list"][idx],
+                    "mu_before": item["mu_before"],
+                    "mu_after": mu_after_i,
+                    "mu_win": item["mu_win"],
+                    "mu_after_win": mu_after_win,
+                    "win_rate": round(item["win_rate"], 6),
+                    "n_wins": item["n_wins"],
+                    "k": k,
+                    "s_pred": metrics["s_pred_list"][idx],
+                    "s_true": [round(item["agent"][0], 6), round(item["agent"][1], 6)],
+                    "s_err": metrics["s_err_list"][idx],
+                    "pg_loss": round(metrics["pg_loss"], 6),
+                    "explore_loss": round(metrics["explore_loss"], 6),
+                    "tight_loss": round(metrics["tight_loss"], 6),
+                    "oob_loss": round(metrics["oob_loss"], 6),
+                    "s_loss": round(metrics["s_loss"], 6),
+                    "total_loss": round(metrics["total_loss"], 6),
+                    "kl": round(metrics["kl"], 6),
+                    "ppo_epochs_run": int(metrics["ppo_epochs_run"]),
+                    "grad_norm_localizer": round(metrics["grad_norm_localizer"], 6),
+                    "localizer_lr": loc_lr,
+                    "v_std_lr": v_std_lr,
+                    "agent_xy": [round(item["agent"][0], 6), round(item["agent"][1], 6)],
+                    "gold_xy": [round(item["gold"][0], 6), round(item["gold"][1], 6)],
+                    "interior_wall": [round(v, 6) for v in item["interior_wall"]],
+                })
+
+            mean_wr = sum(c["win_rate"] for c in collected) / float(m_got)
+            mean_mu_win = sum(1.0 for c in collected if c["mu_win"]) / float(m_got)
+            mean_sig = sum(c["sigma_before"] for c in collected) / float(m_got)
             parts: dict[str, tuple[float, int]] = {
                 "H": (metrics["total_loss"], 1),
                 "localizer": (metrics["total_loss"], 1),
-                "H_win_rate": (win_rate, 1),
-                "H_mu_win": (1.0 if mu_win else 0.0, 1),
-                "H_sigma": (sigma_before, 1),
-                "H_mark_rate": (1.0, 1),
-                "H_s_err": (metrics["s_err"], 1),
+                "H_win_rate": (mean_wr, m_got),
+                "H_mu_win": (mean_mu_win, m_got),
+                "H_sigma": (mean_sig, m_got),
+                "H_mark_rate": (1.0, m_got),
+                "H_s_err": (metrics["s_err"], m_got),
+                "H_oob": (metrics["oob_loss"], 1),
             }
             self._log_step(
                 "H", metrics["total_loss"], 0.0, metrics["grad_norm_localizer"], parts,
@@ -1235,7 +1320,6 @@ class WeekendTrainer(Trainer):
         finally:
             self.embedder.clear_pending()
             self._use_cache(False)
-            path.unlink(missing_ok=True)
             if not self.freeze_lora:
                 self.model.train()
             self.localizer.train()
@@ -1402,7 +1486,13 @@ class WeekendTrainer(Trainer):
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
             per_key[key] = (time.perf_counter() - started) / 2.0
-        expected_s = sum(float(self.mix[key]) * per_key[key] for key in keys)
+        # One Family H optimizer step runs ``mark_batch_size`` rollouts and is
+        # picked with ``step_mix["H"]`` so the cosine horizon matches real steps/s.
+        expected_s = sum(
+            float(self.step_mix[key])
+            * (float(self.mark_batch_size) * per_key[key] if key == "H" else per_key[key])
+            for key in keys
+        )
         if expected_s <= 0.0:
             raise RuntimeError("bench timer did not advance")
         return 1.0 / expected_s
@@ -1434,6 +1524,7 @@ class WeekendTrainer(Trainer):
         payload = {
             **vars(self.args),
             "mixture": self.mix,
+            "step_mixture": self.step_mix,
             "families": [
                 {
                     "key": spec.key, "stage": spec.stage, "default_weight": spec.weight,
@@ -1454,6 +1545,8 @@ class WeekendTrainer(Trainer):
             cosine_steps=self.cosine_steps,
             steps_per_s=rate,
             mixture=self.mix,
+            step_mixture=self.step_mix,
+            mark_batch_size=self.mark_batch_size,
             start=str(self.start_dir),
             hours=self._hours,
         )
@@ -1582,6 +1675,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--mix", default=None, help=mix_help())
     parser.add_argument("--mark-k", type=int, default=DEFAULT_MARK_K)
+    parser.add_argument("--mark-batch-size", type=int, default=DEFAULT_MARK_BATCH_SIZE)
     parser.add_argument("--mark-ppo-epochs", type=int, default=DEFAULT_MARK_PPO_EPOCHS)
     parser.add_argument("--mark-clip-eps", type=float, default=DEFAULT_MARK_CLIP_EPS)
     parser.add_argument("--mark-kl-stop", type=float, default=DEFAULT_MARK_KL_STOP)
@@ -1590,6 +1684,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mark-tight-gamma", type=float, default=DEFAULT_MARK_TIGHT_GAMMA)
     parser.add_argument("--mark-sigma-tight", type=float, default=DEFAULT_MARK_SIGMA_TIGHT)
     parser.add_argument("--mark-s-weight", type=float, default=DEFAULT_MARK_S_WEIGHT)
+    parser.add_argument("--mark-oob-weight", type=float, default=DEFAULT_MARK_OOB_WEIGHT)
     parser.add_argument("--mark-temperature", type=float, default=DEFAULT_MARK_TEMPERATURE)
     parser.add_argument("--mark-max-new-tokens", type=int, default=DEFAULT_MARK_MAX_NEW_TOKENS)
     parser.add_argument("--no-supervise", action="store_true")
@@ -1607,8 +1702,17 @@ def main() -> None:
         raise SystemExit("pass exactly one of --monday and --hours")
     if args.lr <= 0.0 or args.localizer_lr <= 0.0 or args.v_std_lr <= 0.0:
         raise SystemExit("learning rates must be positive")
-    if args.mark_k < 1 or args.mark_ppo_epochs < 1 or args.mark_max_new_tokens < 1:
-        raise SystemExit("--mark-k, --mark-ppo-epochs, --mark-max-new-tokens must be >= 1")
+    if (
+        args.mark_k < 1
+        or args.mark_batch_size < 1
+        or args.mark_ppo_epochs < 1
+        or args.mark_max_new_tokens < 1
+    ):
+        raise SystemExit(
+            "--mark-k, --mark-batch-size, --mark-ppo-epochs, --mark-max-new-tokens must be >= 1"
+        )
+    if args.mark_oob_weight < 0.0:
+        raise SystemExit("--mark-oob-weight must be >= 0")
     if args.mark_clip_eps <= 0.0 or args.mark_kl_stop <= 0.0:
         raise SystemExit("--mark-clip-eps and --mark-kl-stop must be positive")
     if args.mark_sigma_explore <= 0.0 or args.mark_sigma_tight <= 0.0:

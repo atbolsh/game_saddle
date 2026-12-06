@@ -33,7 +33,8 @@ LOCALIZER_MLP_DIM = 2048
 V_STD_HIDDEN_DIM = 256
 DEFAULT_V_STD = 0.05
 MIN_V_STD = 1e-3
-MAX_V_STD = 0.5
+MAX_V_STD = 0.25
+MAX_COORD_OFFSET = 0.25
 GRID_SIDE = 16
 GRID_CELLS = GRID_SIDE * GRID_SIDE
 NO_IMAGE_COORD = 0.5
@@ -124,8 +125,12 @@ class Localizer(nn.Module):
         )
         final_std = self.v_std_head[-1]
         assert isinstance(final_std, nn.Linear)
+        log_lo = math.log(MIN_V_STD)
+        log_hi = math.log(MAX_V_STD)
+        init_frac = (math.log(DEFAULT_V_STD) - log_lo) / (log_hi - log_lo)
+        init_bias = math.log(init_frac / (1.0 - init_frac))
         nn.init.zeros_(final_std.weight)
-        nn.init.constant_(final_std.bias, math.log(DEFAULT_V_STD))
+        nn.init.constant_(final_std.bias, init_bias)
         n_params = sum(p.numel() for p in self.parameters())
         logger.info(
             "Localizer hidden=%d dim=%d refine=%d heads=%d v_std_hidden=%d params=%d",
@@ -140,8 +145,11 @@ class Localizer(nn.Module):
 
         Returns ``coords [B, Q, 4]``, ``cell_logits [B, Q, 2, 256]``, and
         ``v_std [B, Q, 1]``, all fp32. Column order of ``coords`` is
-        ``COORD_ORDER`` (``s``, then ``v``). ``v_std`` is clamped to
-        ``[MIN_V_STD, MAX_V_STD]``.
+        ``COORD_ORDER`` (``s``, then ``v``). Offsets are smoothly bounded to
+        ``(-MAX_COORD_OFFSET, MAX_COORD_OFFSET)`` via ``tanh`` (slope 1 at 0)
+        so outputs stay well inside ``CoordEmbedder``'s domain, and ``v_std``
+        is smoothly mapped onto ``(MIN_V_STD, MAX_V_STD)`` via ``sigmoid``
+        so gradients never vanish at a hard clamp ceiling.
         """
         if grid.shape[1] != GRID_CELLS:
             raise ValueError(
@@ -175,13 +183,17 @@ class Localizer(nn.Module):
         attended = torch.einsum("bqhk,bkd->bqhd", attn, keys)
         points = []
         for head in range(N_COORD_HEADS):
+            raw_off = self.offset[head](attended[..., head, :])
             points.append(
-                expect[..., head, :] + self.offset[head](attended[..., head, :])
+                expect[..., head, :]
+                + MAX_COORD_OFFSET * torch.tanh(raw_off / MAX_COORD_OFFSET)
             )
         coords = torch.cat(points, dim=-1)
         std_in = torch.cat((q_normed, attended[..., 1, :]), dim=-1)
-        log_std = self.v_std_head(std_in).clamp(
-            min=math.log(MIN_V_STD), max=math.log(MAX_V_STD),
+        log_lo = math.log(MIN_V_STD)
+        log_hi = math.log(MAX_V_STD)
+        log_std = log_lo + (log_hi - log_lo) * torch.sigmoid(
+            self.v_std_head(std_in)
         )
         v_std = torch.exp(log_std)
         return coords, cell_logits, v_std
