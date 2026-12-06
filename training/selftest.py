@@ -2328,7 +2328,6 @@ def t1_pure() -> str:
     assert "Reset to pre-analyst" in _analyst_nb
     assert "load_gemma_dir" not in _analyst_nb
     import os as _os
-    import tempfile
     from neural_net.weight_catalog import list_analyst_models
     with tempfile.TemporaryDirectory() as _tmp:
         _w = _Path(_tmp)
