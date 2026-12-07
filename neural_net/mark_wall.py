@@ -53,6 +53,7 @@ DEFAULT_MARK_TIGHT_GAMMA = 0.05
 DEFAULT_MARK_SIGMA_TIGHT = 0.02
 DEFAULT_MARK_S_WEIGHT = 1.0
 DEFAULT_MARK_OOB_WEIGHT = 1.0
+DEFAULT_MARK_WINNER_CE_WEIGHT = 0.5
 DEFAULT_MARK_TEMPERATURE = 0.7
 DEFAULT_MARK_MAX_NEW_TOKENS = 64
 _BLOCKED_BOARD_TRIES = 400
@@ -386,12 +387,14 @@ def mark_wall_ppo_step(
     sigma_tight: float = DEFAULT_MARK_SIGMA_TIGHT,
     s_weight: float = DEFAULT_MARK_S_WEIGHT,
     oob_weight: float = DEFAULT_MARK_OOB_WEIGHT,
+    winner_ce_weight: float = DEFAULT_MARK_WINNER_CE_WEIGHT,
     cell_ce_weight: float = 0.5,
     clip_norm: float = 1.0,
     frozen_params: Sequence[torch.nn.Parameter] | None = None,
 ) -> dict[str, Any]:
-    """Run Localizer-only PPO/GRPO + decoupled two-sided sigma controller +
-    domain box penalty + supervised ``s`` at the closing ``]`` of ``[MARK]``.
+    """Run Localizer-only PPO/GRPO + rejection-sampled winner cell CE (RWR/CEM)
+    + decoupled two-sided sigma controller + domain box penalty + supervised
+    ``s`` at the closing ``]`` of ``[MARK]``.
 
     Accepts either a single board (``grid [1, 256, H]``, ``mark_query [1, 1, H]``,
     ``rewards [K]``, ``v_raw [K, 2]``, ``old_log_prob [K]``) or an ``M``-board
@@ -399,10 +402,13 @@ def mark_wall_ppo_step(
     ``rewards [M, K]``, ``v_raw [M, K, 2]``, ``mu_old [M, 2]``,
     ``sigma_old [M, 1]``, ``old_log_prob [M, K]``).
 
-    ``pg_loss`` uses exact Gaussian Natural Policy Gradient scaling
-    (``sigma_old^2``) with ``sig_cur.detach()`` inside ``v_log_prob`` so
-    sparse far-tail misses cannot inflate ``sigma`` and gradients wrt ``mu``
-    stay in ``[0, 1]`` coordinate units matching ``s_loss`` and Families A..E.
+    ``pg_loss`` scales each mixed board's surrogate by ``sigma_old`` (unit-std
+    score scale ``grad_mu = -mean(adv * z)``, avoiding both ``1/sigma^2``
+    explosions and ``sigma^2`` over-attenuation) with ``sig_cur.detach()`` so
+    sparse far-tail misses cannot inflate ``sigma``. ``winner_ce_loss`` applies
+    pure-RL cross-entropy on the policy's own winning draws (``R_k == 1``)
+    directly into ``cell_logits[:, 0, 1, :]``, bypassing the ``p_j ~ 1e-4``
+    softmax-expectation Jacobian bottleneck without any oracle target.
     """
     if grid.dim() != 3 or mark_query.dim() != 3:
         raise ValueError(
@@ -439,11 +445,15 @@ def mark_wall_ppo_step(
         )
     mu0 = mu_old.detach().to(device=device, dtype=torch.float32).reshape(m, 2)
     sig0 = sigma_old.detach().to(device=device, dtype=torch.float32).reshape(m, 1)
-    sig0_sq = sig0.reshape(m).pow(2)
+    sig0_flat = sig0.reshape(m)
 
     win_rates = rew.mean(dim=-1)
     mixed = (win_rates > 0.0) & (win_rates < 1.0)
     adv = rew - win_rates.unsqueeze(-1)
+    v_cells = cell_index(v_pts)
+    win_mask = (rew > 0.5) & (v_cells >= 0)
+    safe_v_cells = v_cells.clamp(min=0)
+    n_valid_wins = win_mask.sum(dim=-1)
 
     log_sig_exp = math.log(float(sigma_explore))
     log_sig_tight = math.log(float(sigma_tight))
@@ -451,6 +461,7 @@ def mark_wall_ppo_step(
     localizer.train()
     epochs_run = 0
     last_pg = 0.0
+    last_winner_ce = 0.0
     last_explore = 0.0
     last_tight = 0.0
     last_oob = 0.0
@@ -482,12 +493,25 @@ def mark_wall_ppo_step(
             ratio = torch.exp((new_lp - old_lp).clamp(min=-20.0, max=20.0))
             surr1 = ratio * adv
             surr2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps)) * adv
-            per_board_pg = -torch.minimum(surr1, surr2).mean(dim=-1) * sig0_sq
+            per_board_pg = -torch.minimum(surr1, surr2).mean(dim=-1) * sig0_flat
             pg_loss = torch.where(
                 mixed, per_board_pg, per_board_pg.new_zeros(()),
             ).mean()
         else:
             pg_loss = s_l2.new_zeros(())
+
+        if float(winner_ce_weight) > 0.0 and bool((n_valid_wins > 0).any()):
+            log_p_cells = F.log_softmax(cell_logits[:, 0, 1, :], dim=-1)
+            picked_lp = log_p_cells.gather(1, safe_v_cells)
+            per_board_wce = (
+                -(picked_lp * win_mask.float()).sum(dim=-1)
+                / n_valid_wins.clamp(min=1).float()
+            )
+            winner_ce_loss = torch.where(
+                n_valid_wins > 0, per_board_wce, per_board_wce.new_zeros(()),
+            ).mean()
+        else:
+            winner_ce_loss = s_l2.new_zeros(())
 
         log_sig = torch.log(sig_cur).reshape(m)
         explore_loss = (
@@ -506,6 +530,7 @@ def mark_wall_ppo_step(
 
         total_loss = (
             pg_loss
+            + float(winner_ce_weight) * winner_ce_loss
             + explore_loss
             + tight_loss
             + float(oob_weight) * oob_loss
@@ -526,6 +551,7 @@ def mark_wall_ppo_step(
 
         epochs_run += 1
         last_pg = float(pg_loss.detach().item())
+        last_winner_ce = float(winner_ce_loss.detach().item())
         last_explore = float(explore_loss.detach().item())
         last_tight = float(tight_loss.detach().item())
         last_oob = float(oob_loss.detach().item())
@@ -561,6 +587,7 @@ def mark_wall_ppo_step(
     mean_s_err = round(sum(s_err_list) / m, 6)
     return {
         "pg_loss": last_pg,
+        "winner_ce_loss": last_winner_ce,
         "explore_loss": last_explore,
         "tight_loss": last_tight,
         "oob_loss": last_oob,

@@ -76,6 +76,7 @@ from neural_net.mark_wall import (
     DEFAULT_MARK_SIGMA_TIGHT,
     DEFAULT_MARK_TEMPERATURE,
     DEFAULT_MARK_TIGHT_GAMMA,
+    DEFAULT_MARK_WINNER_CE_WEIGHT,
     compute_step_mix,
     mark_wall_ppo_step,
     rollout_mark_wall,
@@ -1246,6 +1247,7 @@ class WeekendTrainer(Trainer):
                 sigma_tight=float(self.args.mark_sigma_tight),
                 s_weight=float(self.args.mark_s_weight),
                 oob_weight=float(self.args.mark_oob_weight),
+                winner_ce_weight=float(self.args.mark_winner_ce_weight),
                 cell_ce_weight=float(self.args.cell_ce_weight),
                 clip_norm=float(self.args.localizer_clip),
                 frozen_params=self._lora_params,
@@ -1285,6 +1287,7 @@ class WeekendTrainer(Trainer):
                     "s_true": [round(item["agent"][0], 6), round(item["agent"][1], 6)],
                     "s_err": metrics["s_err_list"][idx],
                     "pg_loss": round(metrics["pg_loss"], 6),
+                    "winner_ce_loss": round(metrics["winner_ce_loss"], 6),
                     "explore_loss": round(metrics["explore_loss"], 6),
                     "tight_loss": round(metrics["tight_loss"], 6),
                     "oob_loss": round(metrics["oob_loss"], 6),
@@ -1312,6 +1315,7 @@ class WeekendTrainer(Trainer):
                 "H_mark_rate": (1.0, m_got),
                 "H_s_err": (metrics["s_err"], m_got),
                 "H_oob": (metrics["oob_loss"], 1),
+                "H_wce": (metrics["winner_ce_loss"], 1),
             }
             self._log_step(
                 "H", metrics["total_loss"], 0.0, metrics["grad_norm_localizer"], parts,
@@ -1685,6 +1689,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mark-sigma-tight", type=float, default=DEFAULT_MARK_SIGMA_TIGHT)
     parser.add_argument("--mark-s-weight", type=float, default=DEFAULT_MARK_S_WEIGHT)
     parser.add_argument("--mark-oob-weight", type=float, default=DEFAULT_MARK_OOB_WEIGHT)
+    parser.add_argument(
+        "--mark-winner-ce-weight", type=float, default=DEFAULT_MARK_WINNER_CE_WEIGHT,
+    )
     parser.add_argument("--mark-temperature", type=float, default=DEFAULT_MARK_TEMPERATURE)
     parser.add_argument("--mark-max-new-tokens", type=int, default=DEFAULT_MARK_MAX_NEW_TOKENS)
     parser.add_argument("--no-supervise", action="store_true")
@@ -1711,8 +1718,8 @@ def main() -> None:
         raise SystemExit(
             "--mark-k, --mark-batch-size, --mark-ppo-epochs, --mark-max-new-tokens must be >= 1"
         )
-    if args.mark_oob_weight < 0.0:
-        raise SystemExit("--mark-oob-weight must be >= 0")
+    if args.mark_oob_weight < 0.0 or args.mark_winner_ce_weight < 0.0:
+        raise SystemExit("--mark-oob-weight and --mark-winner-ce-weight must be >= 0")
     if args.mark_clip_eps <= 0.0 or args.mark_kl_stop <= 0.0:
         raise SystemExit("--mark-clip-eps and --mark-kl-stop must be positive")
     if args.mark_sigma_explore <= 0.0 or args.mark_sigma_tight <= 0.0:

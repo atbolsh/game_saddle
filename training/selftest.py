@@ -3026,6 +3026,7 @@ def t1_pure() -> str:
         DEFAULT_MARK_BATCH_SIZE,
         DEFAULT_MARK_K,
         DEFAULT_MARK_PPO_EPOCHS,
+        DEFAULT_MARK_WINNER_CE_WEIGHT,
         MARK_WALL_USER,
         compute_step_mix,
         gaussian_kl_isotropic,
@@ -3041,6 +3042,7 @@ def t1_pure() -> str:
     assert DEFAULT_MARK_K == 64
     assert DEFAULT_MARK_BATCH_SIZE == 8
     assert DEFAULT_MARK_PPO_EPOCHS == 1
+    assert DEFAULT_MARK_WINNER_CE_WEIGHT == 0.5
 
     assert MARK_WALL_USER == (
         "Since you can't reach the gold directly, try to use the [MARK] tool "
@@ -3235,18 +3237,69 @@ def t1_pure() -> str:
     _mu3_after_mean = sum(x + y for x, y in _out_oob["mu_after_list"]) / 8.0
     assert _mu3_after_mean < float(_bmu3.mean().item())
 
-    # Family weights: G=0, H=0.50, A..F proportional; step_mix preserves exact board share
+    # 5) Pure-RL winner_cell_ce breaks a saturated softmax lock on distant cells
+    # without touching v_std_head
+    _wce_loc = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    with torch.no_grad():
+        for _p in _wce_loc.parameters():
+            _p.zero_()
+        # Lock head 1 onto top-right cell 15 (x=0.96875, y=0.96875) with saturated softmax
+        _wce_loc.in_proj.weight[0, 16] = 20.0
+        _wce_loc.in_proj.weight[0, 17] = 20.0
+        _wce_loc.q_proj.bias[8] = 20.0
+        _wc0, _wlog0, _wsig0 = _wce_loc.forward_dist(_bg_grid, _bg_q)
+        _wmu0 = _wc0[:, 0, 2:4].clone()
+        _ws0 = _wsig0[:, 0, :].clone()
+        # Winners land in bottom-left cell (0.05, 0.05) -> cell index 15*16 + 0 = 240
+        _w_win_pt = torch.tensor([0.05, 0.05]).view(1, 1, 2).expand(4, 16, 2)
+        _w_los_pt = torch.tensor([0.95, 0.95]).view(1, 1, 2).expand(4, 48, 2)
+        _wv = torch.cat((_w_win_pt, _w_los_pt), dim=1)
+        _wr = torch.cat((torch.ones(4, 16), torch.zeros(4, 48)), dim=1)
+        _wlp = v_log_prob(_wv, _wmu0.unsqueeze(1).expand(4, 64, 2), _ws0.unsqueeze(1).expand(4, 64, 1))
+        _target_cell = 240
+        _logp_before = float(
+            torch.nn.functional.log_softmax(_wlog0[:, 0, 1, :], dim=-1)[:, _target_cell].mean().item()
+        )
+        _wce_std_before = [
+            p.detach().clone() for n, p in _wce_loc.named_parameters() if n.startswith("v_std_head.")
+        ]
+    _wce_params = list(_wce_loc.parameters())
+    _wce_opt = torch.optim.AdamW(_wce_params, lr=5e-2)
+    _out_wce = mark_wall_ppo_step(
+        _wce_loc, _wce_opt, _wce_params,
+        grid=_bg_grid, mark_query=_bg_q, s_true=_bg_s,
+        rewards=_wr, v_raw=_wv, mu_old=_wmu0, sigma_old=_ws0, old_log_prob=_wlp,
+        ppo_epochs=1, explore_beta=0.0, tight_gamma=0.0, s_weight=0.0,
+        oob_weight=0.0, winner_ce_weight=0.5, frozen_params=[_dummy_lora],
+    )
+    assert _out_wce["winner_ce_loss"] > 0.0
+    with torch.no_grad():
+        _, _wlog1, _ = _wce_loc.forward_dist(_bg_grid, _bg_q)
+        _logp_after = float(
+            torch.nn.functional.log_softmax(_wlog1[:, 0, 1, :], dim=-1)[:, _target_cell].mean().item()
+        )
+    assert _logp_after > _logp_before, (_logp_before, _logp_after)
+    for _p0, (_, _p1) in zip(
+        _wce_std_before,
+        [(n, p) for n, p in _wce_loc.named_parameters() if n.startswith("v_std_head.")],
+    ):
+        assert torch.equal(_p0, _p1.detach()), "winner_ce_loss leaked grad into v_std_head"
+
+    # Family weights: G=0, H=0.80, A..F proportional; step_mix preserves exact board share
     _dm = default_mix()
-    assert _dm["G"] == 0.0 and _dm["H"] == 0.50
+    assert _dm["G"] == 0.0 and _dm["H"] == 0.80
     assert abs(sum(_dm.values()) - 1.0) < 1e-9
-    assert _dm["A"] == 0.10 and _dm["B"] == 0.10 and _dm["C"] == 0.10
-    assert _dm["D"] == 0.075 and _dm["E"] == 0.075 and _dm["F"] == 0.05
+    assert _dm["A"] == 0.04 and _dm["B"] == 0.04 and _dm["C"] == 0.04
+    assert _dm["D"] == 0.03 and _dm["E"] == 0.03 and _dm["F"] == 0.02
     _sm = compute_step_mix(_dm, 8)
     _exp_h = _sm["H"] * 8.0
     _exp_other = sum(v for k, v in _sm.items() if k != "H")
-    assert abs(_exp_h / (_exp_h + _exp_other) - 0.50) < 1e-9
+    assert abs(_exp_h / (_exp_h + _exp_other) - 0.80) < 1e-9
     _pm = parse_mix(None)
-    assert "G" not in _pm and abs(_pm["H"] - 0.50) < 1e-9
+    assert "G" not in _pm and abs(_pm["H"] - 0.80) < 1e-9
     _pm_sub = parse_mix("H=0.7,C=0.3,A=0,B=0,D=0,E=0,F=0")
     assert set(_pm_sub) == {"C", "H"} and abs(_pm_sub["H"] - 0.7) < 1e-9
     _sm_sub = compute_step_mix(_pm_sub, 8)

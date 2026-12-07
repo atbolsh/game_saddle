@@ -115,17 +115,17 @@ def _build_g(rng, tmp, step, place_image):
 # ---------------------------------------------------------------- the list
 # key, stage, sample label, weight, inject, prompt_readout, build, eval
 FAMILIES: tuple[Family, ...] = (
-    Family("A", "gaze", "gaze/oracle", 0.10, "oracle", False, _build_a, _eval_gaze),
-    Family("B", "gaze_game", "gaze/game", 0.10, "feedback", True, _build_b, _eval_gaze_game),
-    Family("C", "look_move", "look_move", 0.10, "oracle", False, _build_c, _eval_look),
-    Family("D", "begin", "begin", 0.075, "oracle", False, _build_d, _eval_begin),
-    Family("E", "retarget", "retarget", 0.075, "oracle", False, _build_e, _eval_retarget),
-    Family("F", "anchor", "anchor", 0.05, "oracle", False, None, None),
+    Family("A", "gaze", "gaze/oracle", 0.04, "oracle", False, _build_a, _eval_gaze),
+    Family("B", "gaze_game", "gaze/game", 0.04, "feedback", True, _build_b, _eval_gaze_game),
+    Family("C", "look_move", "look_move", 0.04, "oracle", False, _build_c, _eval_look),
+    Family("D", "begin", "begin", 0.03, "oracle", False, _build_d, _eval_begin),
+    Family("E", "retarget", "retarget", 0.03, "oracle", False, _build_e, _eval_retarget),
+    Family("F", "anchor", "anchor", 0.02, "oracle", False, None, None),
     # G: deactivated by default (code and eval kept intact).
     Family("G", "shift", "shift", 0.0, "feedback", True, _build_g, _eval_shift),
     # H: blocked internal-wall [MARK] waypoint RL (Localizer-only gradient;
     # always sealed room, 1 gold, 1 interior wall blocking agent -> gold).
-    Family("H", "mark_wall", "mark_wall", 0.50, "rl", False, None, _eval_mark_wall),
+    Family("H", "mark_wall", "mark_wall", 0.80, "rl", False, None, _eval_mark_wall),
 )
 
 # -------------------------------------------------------- family G: shifts
