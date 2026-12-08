@@ -282,6 +282,8 @@ _S2_MOVE_LINES = (
 
 S2_MOVE_TOKEN = "[MOVE]"
 S2_MOVE_RE = re.compile(r"\[MOVE\]\s*\Z")
+S2_MARK_TOKEN = "[MARK]"
+S2_MARK_RE = re.compile(r"\[MARK\]\s*\Z")
 S2_END_TOKEN = _TOK_END_GAME
 S2_END_RE = re.compile(r"\[END_GAME\]\s*\Z")
 S2_SEALED_NOTE = "none -- room is sealed and empty"
@@ -302,6 +304,11 @@ def s2_move_reply(line: str) -> str:
 def ends_with_move(text: str) -> bool:
     """True when ``text`` ends with ``[MOVE]``, ignoring trailing space."""
     return S2_MOVE_RE.search(text) is not None
+
+
+def ends_with_mark(text: str) -> bool:
+    """True when ``text`` ends with ``[MARK]``, ignoring trailing space."""
+    return S2_MARK_RE.search(text) is not None
 
 
 def ends_with_end_game(text: str) -> bool:
@@ -353,6 +360,25 @@ _BLOCK_S2_LOOK_MOVE = (
     "A question about the picture or about your gaze gets an answer and "
     "then the message ends. Do not write [MOVE] unless you were asked to "
     "move. [END_GAME] has its own rule below."
+)
+
+_BLOCK_S2_MARK = (
+    "Aiming strategy — [MARK]: before moving, or whenever you want to check "
+    "your aim (or are asked to mark a spot), you may attend to the target and "
+    "write [MARK] on its own line:\n"
+    "\n"
+    "  [MARK]\n"
+    "\n"
+    "[MARK] places a bright blue dot (the size of a gold) at your current v "
+    "and updates the picture in place, then your same message continues right "
+    "after [MARK] so you can see where your aim landed. If the blue dot "
+    "missed your target, adjust your aim and write [MARK] again (the new dot "
+    "replaces the old one). Once the blue dot is on your target, write [MOVE] "
+    "on its own last line: [MOVE] sends your body toward the marked point and "
+    "clears the dot. If you end your reply without [MOVE], the blue dot stays "
+    "on the board for the next turn so you or the user can inspect where it "
+    "landed (for example, left or right of the target). [MARK] is optional; "
+    "without it, [MOVE] aims directly at the [MOVE] token's v as usual."
 )
 
 _BLOCK_S2_MOVE_REPORT = (
@@ -435,6 +461,7 @@ CORE_S2_TIPS: list[tuple[str, str]] = [
     ("core_s2_020_world", _BLOCK_S2_WORLD),
     ("core_s2_030_goal", _BLOCK_S2_GOAL),
     ("core_s2_040_look_move", _BLOCK_S2_LOOK_MOVE),
+    ("core_s2_045_mark", _BLOCK_S2_MARK),
     ("core_s2_050_move_report", _BLOCK_S2_MOVE_REPORT),
     ("core_s2_060_failure", _BLOCK_S2_FAILURE),
     ("core_s2_070_tip", _BLOCK_S2_TIP),

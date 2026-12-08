@@ -2328,7 +2328,6 @@ def t1_pure() -> str:
     assert "Reset to pre-analyst" in _analyst_nb
     assert "load_gemma_dir" not in _analyst_nb
     import os as _os
-    import tempfile
     from neural_net.weight_catalog import list_analyst_models
     with tempfile.TemporaryDirectory() as _tmp:
         _w = _Path(_tmp)
@@ -2734,6 +2733,582 @@ def t1_pure() -> str:
     assert "S1S2" not in _he_src
     checks += 1
 
+    # ---- sports learning: Localizer Gaussian head, legacy load, draw_mark, [MARK] helpers
+    import math as _math
+    import numpy as _np
+    from PIL import Image as _PILImage
+
+    from agent.modes import (
+        CORE_S2_TIPS,
+        S2_MARK_TOKEN,
+        _BLOCK_S2_MARK,
+        ends_with_mark,
+    )
+    from neural_net.localizer import (
+        DEFAULT_V_STD,
+        GRID_CELLS,
+        MAX_COORD_OFFSET,
+        MAX_V_STD,
+        MIN_V_STD,
+        Localizer,
+        sample_v,
+        v_log_prob,
+    )
+    from neural_net.loop import (
+        GenerateResult,
+        _clamp_mark,
+        _combined_continuation_codes,
+        _extend_encoded_with_reply,
+        _new_mark_close,
+        _replace_image,
+        _resolve_move_v,
+        _summarize_v_std,
+        format_v_std,
+    )
+    from neural_net.render import MARK_COLOR, draw_mark
+    from neural_net.s2 import GemmaS2, _readout_coords, load_localizer_state
+
+    _s2_cats = [cat for cat, _tip in CORE_S2_TIPS]
+    assert "core_s2_045_mark" in _s2_cats
+    assert _s2_cats.index("core_s2_040_look_move") < _s2_cats.index("core_s2_045_mark")
+    assert _s2_cats.index("core_s2_045_mark") < _s2_cats.index("core_s2_050_move_report")
+    assert dict(CORE_S2_TIPS)["core_s2_045_mark"] == _BLOCK_S2_MARK
+    assert S2_MARK_TOKEN in _BLOCK_S2_MARK
+    assert GemmaS2("gemma-4-12b").sample_v is True
+
+    _loc = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    _grid = torch.randn(2, GRID_CELLS, 16)
+    _query = torch.randn(2, 3, 16)
+    _coords2, _logits2 = _loc(_grid, _query)
+    _coords3, _logits3, _vstd = _loc.forward_dist(_grid, _query)
+    assert _coords2.shape == (2, 3, 4) and _logits2.shape == (2, 3, 2, GRID_CELLS)
+    assert torch.allclose(_coords2, _coords3) and torch.allclose(_logits2, _logits3)
+    assert _vstd.shape == (2, 3, 1)
+    assert torch.allclose(
+        _vstd, torch.full_like(_vstd, DEFAULT_V_STD), atol=1e-6,
+    ), _vstd
+    assert MAX_V_STD == 0.25 and MAX_COORD_OFFSET == 0.25
+
+    # Smooth tanh offset bound keeps coords well inside CoordEmbedder [-1, 2]
+    _loc_bound = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    with torch.no_grad():
+        _loc_bound.offset[0].bias.fill_(100.0)
+        _loc_bound.offset[1].bias.fill_(-100.0)
+    _cb, _, _ = _loc_bound.forward_dist(_grid, _query)
+    assert float(_cb.min()) > -MAX_COORD_OFFSET - 1e-5, float(_cb.min())
+    assert float(_cb.max()) < 1.0 + MAX_COORD_OFFSET + 1e-5, float(_cb.max())
+
+    # Smooth sigmoid v_std stays inside [MIN_V_STD, MAX_V_STD] and keeps non-zero grad
+    for _raw_b in (8.0, -8.0):
+        _loc_bound.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            _loc_bound.v_std_head[-1].weight.zero_()
+            _loc_bound.v_std_head[-1].bias.fill_(_raw_b)
+        _, _, _sb = _loc_bound.forward_dist(_grid, _query)
+        assert float(_sb.min()) > MIN_V_STD and float(_sb.max()) < MAX_V_STD
+        _sb.mean().backward()
+        _bgrad = _loc_bound.v_std_head[-1].bias.grad
+        assert _bgrad is not None and float(_bgrad.abs().item()) > 0.0
+    for _raw_ext in (50.0, -50.0):
+        with torch.no_grad():
+            _loc_bound.v_std_head[-1].bias.fill_(_raw_ext)
+        _, _, _sext = _loc_bound.forward_dist(_grid, _query)
+        assert torch.isfinite(_sext).all()
+        assert float(_sext.min()) >= MIN_V_STD - 1e-7
+        assert float(_sext.max()) <= MAX_V_STD + 1e-7
+
+    _gen = torch.Generator().manual_seed(0)
+    _sampled, _lp = sample_v(_coords3, _vstd, generator=_gen)
+    assert torch.equal(_sampled[..., 0:2], _coords3[..., 0:2])
+    assert not torch.equal(_sampled[..., 2:4], _coords3[..., 2:4])
+    assert float(_sampled[..., 2:4].min()) >= 0.0
+    assert float(_sampled[..., 2:4].max()) <= 1.0
+    assert _lp.shape == (2, 3)
+
+    _m = torch.tensor([[0.4, 0.6]], requires_grad=True)
+    _s = torch.tensor([[0.05]], requires_grad=True)
+    _pt = torch.tensor([[0.45, 0.50]])
+    _got_lp = v_log_prob(_pt, _m, _s)
+    _expected_lp = (
+        -0.5 * (((0.45 - 0.4) / 0.05) ** 2 + ((0.50 - 0.6) / 0.05) ** 2)
+        - 2.0 * _math.log(0.05)
+        - _math.log(2.0 * _math.pi)
+    )
+    assert abs(float(_got_lp.item()) - _expected_lp) < 1e-5, (
+        float(_got_lp.item()), _expected_lp,
+    )
+    (-_got_lp).backward()
+    assert _m.grad is not None and torch.isfinite(_m.grad).all()
+    assert float(_m.grad.abs().sum()) > 0.0
+    assert _s.grad is not None and torch.isfinite(_s.grad).all()
+    assert float(_s.grad.abs().sum()) > 0.0
+
+    # Legacy pre-v_std_head state_dict loads cleanly with default 0.05; bad keys raise
+    _legacy_sd = {
+        k: v.clone()
+        for k, v in _loc.state_dict().items()
+        if not k.startswith("v_std_head.")
+    }
+    _loc2 = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    load_localizer_state(_loc2, _legacy_sd, path="legacy.pt")
+    _c_leg, _l_leg, _std_leg = _loc2.forward_dist(_grid, _query)
+    assert torch.allclose(_c_leg, _coords3, atol=1e-6)
+    assert torch.allclose(
+        _std_leg, torch.full_like(_std_leg, DEFAULT_V_STD), atol=1e-6,
+    )
+    try:
+        load_localizer_state(
+            _loc2, {**_legacy_sd, "bogus.weight": torch.zeros(1)}, path="bad.pt",
+        )
+        raise AssertionError("unexpected localizer key did not raise")
+    except RuntimeError as exc:
+        assert "unexpected" in str(exc), exc
+    _partial_sd = dict(_loc.state_dict())
+    del _partial_sd["v_std_head.2.bias"]
+    try:
+        load_localizer_state(_loc2, _partial_sd, path="partial.pt")
+        raise AssertionError("partial v_std_head did not raise")
+    except RuntimeError as exc:
+        assert "missing" in str(exc), exc
+
+    # Blue dot rendering (y-up, gold radius, non-mutating)
+    _blank = _np.full((128, 128, 3), 255, dtype=_np.uint8)
+    _marked = draw_mark(_blank, (0.25, 0.75), gold_r=1.0 / 16)
+    assert int(_blank.min()) == 255
+    assert tuple(int(v) for v in _marked[32, 32]) == MARK_COLOR
+    assert tuple(int(v) for v in _marked[110, 110]) == (255, 255, 255)
+    _top = draw_mark(_blank, (0.5, 0.9), gold_r=1.0 / 16)
+    assert tuple(int(v) for v in _top[12, 64]) == MARK_COLOR
+    assert tuple(int(v) for v in _top[115, 64]) == (255, 255, 255)
+
+    # [MARK] parsing, duplicate-whitespace guard, image replacement, continuation codes
+    assert ends_with_mark("Aiming here\n[MARK]")
+    assert ends_with_mark("Aiming here\n[MARK]  \n")
+    assert not ends_with_mark("Aiming here [MARK] done")
+    _hit1, _end1 = _new_mark_close("Look [MARK]", 0)
+    assert _hit1 and _end1 == len("Look [MARK]")
+    _hit_ws, _end_ws = _new_mark_close("Look [MARK]\n  ", _end1)
+    assert not _hit_ws and _end_ws == _end1
+    _hit2, _end2 = _new_mark_close("Look [MARK]\nAgain [MARK]", _end_ws)
+    assert _hit2 and _end2 > _end1
+
+    _pil = _PILImage.fromarray(_marked, mode="RGB")
+    _orig_msgs = [
+        {"role": "system", "content": "sys"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "mark gold"},
+                {"type": "image", "path": "/tmp/old.png"},
+            ],
+        },
+    ]
+    _rep_msgs = _replace_image(_orig_msgs, _pil)
+    assert _orig_msgs[1]["content"][1].get("path") == "/tmp/old.png"
+    _img_parts = [p for p in _rep_msgs[1]["content"] if p.get("type") == "image"]
+    assert len(_img_parts) == 1 and _img_parts[0].get("image") is _pil
+    assert "path" not in _img_parts[0]
+
+    _enc = {
+        "input_ids": torch.tensor([[10, 11, 12, 13]]),
+        "attention_mask": torch.tensor([[1, 1, 1, 1]]),
+        "mm_token_type_ids": torch.tensor([[0, 1, 1, 0]]),
+    }
+    _ext = _extend_encoded_with_reply(_enc, [20, 21])
+    assert _ext["input_ids"].tolist() == [[10, 11, 12, 13, 20, 21]]
+    assert _ext["attention_mask"].tolist() == [[1, 1, 1, 1, 1, 1]]
+    assert _ext["mm_token_type_ids"].tolist() == [[0, 1, 1, 0, 0, 0]]
+    _cont_codes = _combined_continuation_codes(
+        ([1], [[0.1, 0.2, 0.3, 0.4]]),
+        4,
+        [0.5, 0.5, 0.6, 0.7],
+        [
+            {"s": [0.5, 0.5], "v": [0.8, 0.9]},
+            {"s": [0.5, 0.5], "v": [0.2, 0.3]},
+        ],
+        torch.device("cpu"),
+    )
+    assert _cont_codes is not None
+    _cc, _cp = _cont_codes
+    assert _cp.tolist() == [[1, 4, 5]]
+    assert torch.allclose(_cc[0, 1], torch.tensor([0.5, 0.5, 0.6, 0.7]))
+    assert torch.allclose(_cc[0, 2], torch.tensor([0.5, 0.5, 0.8, 0.9]))
+
+    # Mark v-override, clamping, persistence vs clear-on-move
+    assert _clamp_mark([-0.2, 1.3]) == [0.0, 1.0]
+    assert _resolve_move_v(None, [0.2, 0.3]) == [0.2, 0.3]
+    assert _resolve_move_v([0.7, 0.8], [0.2, 0.3]) == [0.7, 0.8]
+    _res_persisted = GenerateResult(
+        text="Marked [MARK]", n_tokens=2, n_s1_steps=0, log_path="x",
+        moved=False, ended=False, v=None, move=None,
+        mark=[0.7, 0.8], marks=[[0.4, 0.4], [0.7, 0.8]], final_v=[0.2, 0.3],
+    )
+    assert _res_persisted.effective_v == [0.7, 0.8]
+    _res_moved = GenerateResult(
+        text="Go [MOVE]", n_tokens=2, n_s1_steps=5, log_path="x",
+        moved=True, ended=False, v=[0.7, 0.8], move=None,
+        mark=None, marks=[], final_v=[0.2, 0.3],
+        sampled_v=True, v_std=0.05, v_std_range=(0.05, 0.05),
+    )
+    assert _res_moved.effective_v == [0.7, 0.8] and _res_moved.mark is None
+    assert "std=" not in _res_moved.text
+    assert format_v_std(_res_moved) == "std=0.0500 (sampled)"
+
+    # std_override reporting + _summarize_v_std + user-only format_v_std variants
+    _rc, _rstd = _readout_coords(
+        _loc, _grid[:1], _query[:1, :1, :],
+        sample_v=True, std_override=0.12, generator=torch.Generator().manual_seed(1),
+    )
+    assert _rc.shape == (1, 4) and abs(float(_rstd[0, 0].item()) - 0.12) < 1e-6
+    _act_std, _rng_std = _summarize_v_std([
+        {"v_std": 0.04, "mark_close": False, "move_close": False},
+        {"v_std": 0.09, "mark_close": True, "move_close": False},
+        {"v_std": 0.02, "mark_close": False, "move_close": True},
+    ])
+    assert _act_std == 0.09 and _rng_std == (0.02, 0.09)
+    _res_vary = GenerateResult(
+        text="Done", n_tokens=3, n_s1_steps=0, log_path="x",
+        moved=False, ended=False, v=None, move=None,
+        sampled_v=True, v_std=0.09, v_std_range=(0.02, 0.09),
+    )
+    assert format_v_std(_res_vary) == "std=0.0200..0.0900, action=0.0900 (sampled)"
+    _res_det = GenerateResult(
+        text="Done", n_tokens=1, n_s1_steps=0, log_path="x",
+        moved=False, ended=False, v=None, move=None,
+        sampled_v=False, v_std=0.05, v_std_range=(0.05, 0.05),
+    )
+    assert format_v_std(_res_det) == "std=off (deterministic; head=0.0500)"
+    _res_ovr = GenerateResult(
+        text="Done", n_tokens=1, n_s1_steps=0, log_path="x",
+        moved=False, ended=False, v=None, move=None,
+        sampled_v=True, v_std=0.12, v_std_range=(0.12, 0.12), v_std_override=0.12,
+    )
+    assert format_v_std(_res_ovr) == "std=0.1200 (override=0.1200)"
+    assert "sample_v=False" in (_root / "neural_net" / "s2_weekend_eval.py").read_text()
+    assert "sample_v=False" in (_root / "neural_net" / "s2_weekend_train.py").read_text()
+    _play_src = (_root / "notebooks" / "play.ipynb").read_text()
+    assert "session.render_frame()" in _play_src
+    assert "format_v_std" in _play_src
+    assert "fs-wall-switch" in _play_src
+    assert "num_extra_walls=1 if state" in _play_src
+    _ts2_src = (_root / "notebooks" / "testing_s2.ipynb").read_text()
+    assert "format_v_std" in _ts2_src
+
+    # Internal wall option on new_multi_gold_game + rotated interior walls in boundary_openings
+    _gw_sealed = new_multi_gold_game(
+        n_gold=1, opening="forbid", num_extra_walls=1,
+    )
+    assert len(_gw_sealed.settings.walls) == 5, len(_gw_sealed.settings.walls)
+    assert settings_to_dict(_gw_sealed.settings)["openings"] == []
+    for _ in range(15):
+        _gw_open = new_multi_gold_game(
+            n_gold=1, opening="require", num_extra_walls=1,
+        )
+        assert len(_gw_open.settings.walls) == 6, len(_gw_open.settings.walls)
+        _gw_dict = settings_to_dict(_gw_open.settings)
+        assert _gw_dict["openings"]
+        _gw_rec = reconcile_walls_to_openings(
+            _gw_dict["walls"], _gw_dict["openings"],
+        )
+        assert len(_gw_rec) == len(_gw_dict["walls"])
+
+    # ---- Family H (mark_wall): visibility, blocked board, Localizer-only PPO, mix
+    from neural_net.mark_wall import (
+        DEFAULT_MARK_BATCH_SIZE,
+        DEFAULT_MARK_K,
+        DEFAULT_MARK_PPO_EPOCHS,
+        DEFAULT_MARK_WINNER_CE_WEIGHT,
+        MARK_WALL_USER,
+        compute_step_mix,
+        gaussian_kl_isotropic,
+        has_valid_waypoint,
+        mark_wall_ppo_step,
+        new_blocked_wall_game,
+        segment_clear,
+        segment_clear_of_wall,
+        waypoint_reward,
+    )
+    from neural_net.s2_families import default_mix, parse_mix
+
+    assert DEFAULT_MARK_K == 64
+    assert DEFAULT_MARK_BATCH_SIZE == 8
+    assert DEFAULT_MARK_PPO_EPOCHS == 1
+    assert DEFAULT_MARK_WINNER_CE_WEIGHT == 0.5
+
+    assert MARK_WALL_USER == (
+        "Since you can't reach the gold directly, try to use the [MARK] tool "
+        "to pick an intermediate spot (from which you can reach the gold later). "
+        "Do nothing else."
+    )
+    # Axis-aligned wall blocking (0.2, 0.5) -> (0.8, 0.5); waypoint (0.5, 0.85) goes around
+    _bar = [0.45, 0.20, 0.10, 0.50, 0.0]
+    assert not segment_clear_of_wall((0.2, 0.5), (0.8, 0.5), _bar)
+    assert segment_clear_of_wall((0.2, 0.5), (0.5, 0.85), _bar)
+    assert segment_clear_of_wall((0.5, 0.85), (0.8, 0.5), _bar)
+    assert waypoint_reward((0.5, 0.85), (0.2, 0.5), (0.8, 0.5), [_bar]) == 1.0
+    assert waypoint_reward((0.5, 0.5), (0.2, 0.5), (0.8, 0.5), [_bar]) == 0.0
+    assert waypoint_reward((-0.1, 0.85), (0.2, 0.5), (0.8, 0.5), [_bar]) == 0.0
+    # Rotated 90-degree horizontal wall centered across y ~ 0.5
+    _rot_bar = [0.75, 0.45, 0.10, 0.50, _math.pi / 2.0]
+    assert not segment_clear_of_wall((0.5, 0.2), (0.5, 0.8), _rot_bar)
+    assert segment_clear_of_wall((0.5, 0.2), (0.15, 0.5), _rot_bar)
+    assert waypoint_reward((0.15, 0.5), (0.5, 0.2), (0.5, 0.8), [_rot_bar]) == 1.0
+
+    # 20 blocked sealed 1-gold boards
+    _mw_rng = random.Random(20261204)
+    for _ in range(20):
+        _bg = new_blocked_wall_game(game_size=128, rng=_mw_rng)
+        _bs = _bg.settings
+        assert len(_bs.gold) == 1
+        assert len(_bs.walls) == 5
+        assert settings_to_dict(_bs)["openings"] == []
+        _ba = (float(_bs.agent_x), float(_bs.agent_y))
+        _bgold = (float(_bs.gold[0][0]), float(_bs.gold[0][1]))
+        assert not segment_clear(_ba, _bgold, _bs.walls)
+        assert has_valid_waypoint(_ba, _bgold, _bs.walls)
+
+    # Localizer-only PPO/GRPO: all-0 widens sigma, mixed pulls mu, s improves, 0 trunk grad
+    _kl0 = gaussian_kl_isotropic(
+        torch.tensor([0.5, 0.5]), torch.tensor([0.05]),
+        torch.tensor([0.5, 0.5]), torch.tensor([0.05]),
+    )
+    assert abs(float(_kl0.item())) < 1e-6
+    _mw_loc = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    _mw_body = [p for n, p in _mw_loc.named_parameters() if not n.startswith("v_std_head.")]
+    _mw_std = [p for n, p in _mw_loc.named_parameters() if n.startswith("v_std_head.")]
+    _mw_opt = torch.optim.AdamW([
+        {"params": _mw_body, "lr": 1e-3, "weight_decay": 0.01},
+        {"params": _mw_std, "lr": 5e-3, "weight_decay": 0.0},
+    ])
+    _dummy_lora = torch.nn.Parameter(torch.randn(4, 4))
+    _mw_grid = torch.randn(1, GRID_CELLS, 16)
+    _mw_q = torch.randn(1, 1, 16)
+    _mw_s_true = torch.tensor([0.2, 0.8])
+    with torch.no_grad():
+        _c0, _, _sig0 = _mw_loc.forward_dist(_mw_grid, _mw_q)
+        _mu0 = _c0[0, 0, 2:4].clone()
+        _s0_val = float(_sig0[0, 0, 0].item())
+        _v_zero = _mu0.unsqueeze(0) + _sig0[0, 0].unsqueeze(0) * torch.randn(16, 2)
+        _lp0 = v_log_prob(_v_zero, _mu0.expand(16, 2), _sig0[0, 0].expand(16, 1))
+    _out_zero = mark_wall_ppo_step(
+        _mw_loc, _mw_opt, _mw_body + _mw_std,
+        grid=_mw_grid, mark_query=_mw_q, s_true=_mw_s_true,
+        rewards=torch.zeros(16), v_raw=_v_zero, mu_old=_mu0,
+        sigma_old=_sig0[0, 0], old_log_prob=_lp0,
+        ppo_epochs=2, frozen_params=[_dummy_lora],
+    )
+    assert _out_zero["sigma_after"] > _s0_val, (_out_zero["sigma_after"], _s0_val)
+    assert _dummy_lora.grad is None
+
+    # Mixed rewards: hits near mu + (0.1, 0.1), misses near mu - (0.1, 0.1)
+    with torch.no_grad():
+        _c1, _, _sig1 = _mw_loc.forward_dist(_mw_grid, _mw_q)
+        _mu1 = _c1[0, 0, 2:4].clone()
+        _v_pos = _mu1.unsqueeze(0) + torch.tensor([[0.08, 0.08]]).expand(8, 2)
+        _v_neg = _mu1.unsqueeze(0) - torch.tensor([[0.08, 0.08]]).expand(8, 2)
+        _v_mix = torch.cat((_v_pos, _v_neg), dim=0)
+        _r_mix = torch.cat((torch.ones(8), torch.zeros(8)), dim=0)
+        _lp1 = v_log_prob(_v_mix, _mu1.expand(16, 2), _sig1[0, 0].expand(16, 1))
+    _out_mix = mark_wall_ppo_step(
+        _mw_loc, _mw_opt, _mw_body + _mw_std,
+        grid=_mw_grid, mark_query=_mw_q, s_true=_mw_s_true,
+        rewards=_r_mix, v_raw=_v_mix, mu_old=_mu1,
+        sigma_old=_sig1[0, 0], old_log_prob=_lp1,
+        ppo_epochs=2, frozen_params=[_dummy_lora],
+    )
+    assert _out_mix["mu_after"][0] > float(_mu1[0].item())
+    assert _out_mix["mu_after"][1] > float(_mu1[1].item())
+    assert _dummy_lora.grad is None
+
+    # Batched M=4, K=64 step: shapes, detached sigma from pg_loss, two-sided pull-back,
+    # all-1 tightening, and OOB domain penalty
+    _mw_loc_b = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    _mw_b_body = [p for n, p in _mw_loc_b.named_parameters() if not n.startswith("v_std_head.")]
+    _mw_b_std = [p for n, p in _mw_loc_b.named_parameters() if n.startswith("v_std_head.")]
+    _mw_b_opt = torch.optim.AdamW([
+        {"params": _mw_b_body, "lr": 1e-3, "weight_decay": 0.01},
+        {"params": _mw_b_std, "lr": 5e-3, "weight_decay": 0.0},
+    ])
+    _bg_grid = torch.randn(4, GRID_CELLS, 16)
+    _bg_q = torch.randn(4, 1, 16)
+    _bg_s = torch.tensor([[0.2, 0.8], [0.8, 0.2], [0.3, 0.3], [0.7, 0.7]])
+
+    # 1) pg_loss alone does not move v_std_head (sigma detached inside v_log_prob)
+    with torch.no_grad():
+        _bc0, _, _bsig0 = _mw_loc_b.forward_dist(_bg_grid, _bg_q)
+        _bmu0 = _bc0[:, 0, 2:4].clone()
+        _bs0 = _bsig0[:, 0, :].clone()
+        _bv0 = _bmu0.unsqueeze(1) + torch.randn(4, 64, 2) * _bs0.unsqueeze(1)
+        _blp0 = v_log_prob(_bv0, _bmu0.unsqueeze(1).expand(4, 64, 2), _bs0.unsqueeze(1).expand(4, 64, 1))
+        _br0 = torch.cat((torch.ones(4, 16), torch.zeros(4, 48)), dim=1)
+        _std_w_before = [p.detach().clone() for p in _mw_b_std]
+    _out_pg_only = mark_wall_ppo_step(
+        _mw_loc_b, _mw_b_opt, _mw_b_body + _mw_b_std,
+        grid=_bg_grid, mark_query=_bg_q, s_true=_bg_s,
+        rewards=_br0, v_raw=_bv0, mu_old=_bmu0, sigma_old=_bs0, old_log_prob=_blp0,
+        ppo_epochs=1, explore_beta=0.0, tight_gamma=0.0, s_weight=0.0, oob_weight=0.0,
+        frozen_params=[_dummy_lora],
+    )
+    assert _out_pg_only["batch_size"] == 4
+    assert len(_out_pg_only["sigma_after_list"]) == 4
+    assert len(_out_pg_only["mu_after_list"]) == 4
+    for _p_old, _p_new in zip(_std_w_before, _mw_b_std):
+        assert torch.equal(_p_old, _p_new.detach()), "pg_loss leaked grad into v_std_head"
+
+    # 2) Two-sided L_sigma pulls sigma DOWN toward sigma_explore when above 0.20 on all-0
+    with torch.no_grad():
+        _mw_loc_b.v_std_head[-1].weight.zero_()
+        _mw_loc_b.v_std_head[-1].bias.fill_(3.5)
+        _bc1, _, _bsig1 = _mw_loc_b.forward_dist(_bg_grid, _bg_q)
+        _bmu1 = _bc1[:, 0, 2:4].clone()
+        _bs1 = _bsig1[:, 0, :].clone()
+        _sig_hi = float(_bs1.mean().item())
+        assert _sig_hi > 0.21, _sig_hi
+        _bv1 = _bmu1.unsqueeze(1) + torch.randn(4, 64, 2) * _bs1.unsqueeze(1)
+        _blp1 = v_log_prob(_bv1, _bmu1.unsqueeze(1).expand(4, 64, 2), _bs1.unsqueeze(1).expand(4, 64, 1))
+    _out_pullback = mark_wall_ppo_step(
+        _mw_loc_b, _mw_b_opt, _mw_b_body + _mw_b_std,
+        grid=_bg_grid, mark_query=_bg_q, s_true=_bg_s,
+        rewards=torch.zeros(4, 64), v_raw=_bv1, mu_old=_bmu1, sigma_old=_bs1, old_log_prob=_blp1,
+        ppo_epochs=1, sigma_explore=0.20, frozen_params=[_dummy_lora],
+    )
+    assert _out_pullback["sigma_after"] < _sig_hi, (_out_pullback["sigma_after"], _sig_hi)
+
+    # 3) All-1 batch tightens sigma toward sigma_tight
+    with torch.no_grad():
+        _bc2, _, _bsig2 = _mw_loc_b.forward_dist(_bg_grid, _bg_q)
+        _bmu2 = _bc2[:, 0, 2:4].clone()
+        _bs2 = _bsig2[:, 0, :].clone()
+        _sig_pre_tight = float(_bs2.mean().item())
+        _bv2 = _bmu2.unsqueeze(1) + torch.randn(4, 64, 2) * _bs2.unsqueeze(1)
+        _blp2 = v_log_prob(_bv2, _bmu2.unsqueeze(1).expand(4, 64, 2), _bs2.unsqueeze(1).expand(4, 64, 1))
+    _out_tight = mark_wall_ppo_step(
+        _mw_loc_b, _mw_b_opt, _mw_b_body + _mw_b_std,
+        grid=_bg_grid, mark_query=_bg_q, s_true=_bg_s,
+        rewards=torch.ones(4, 64), v_raw=_bv2, mu_old=_bmu2, sigma_old=_bs2, old_log_prob=_blp2,
+        ppo_epochs=1, frozen_params=[_dummy_lora],
+    )
+    assert _out_tight["sigma_after"] < _sig_pre_tight
+
+    # 4) OOB penalty pulls mu back toward [0, 1]^2 when mu exceeds [0, 1]
+    _oob_loc = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    with torch.no_grad():
+        for _p in _oob_loc.parameters():
+            _p.zero_()
+        # Make refine an identity residual and attend head 1 to top-right cell (0.96875, 0.96875)
+        _oob_loc.in_proj.weight[0, 16] = 10.0
+        _oob_loc.in_proj.weight[0, 17] = 10.0
+        _oob_loc.q_proj.bias[8] = 10.0
+        _oob_loc.offset[1].bias.fill_(0.5)
+        _bc3, _, _bsig3 = _oob_loc.forward_dist(_bg_grid, _bg_q)
+        _bmu3 = _bc3[:, 0, 2:4].clone()
+        _bs3 = _bsig3[:, 0, :].clone()
+        assert float(_bmu3.min()) > 1.05, float(_bmu3.min())
+        _bv3 = _bmu3.unsqueeze(1) + torch.randn(4, 64, 2) * _bs3.unsqueeze(1)
+        _blp3 = v_log_prob(_bv3, _bmu3.unsqueeze(1).expand(4, 64, 2), _bs3.unsqueeze(1).expand(4, 64, 1))
+    _oob_params = list(_oob_loc.parameters())
+    _oob_opt = torch.optim.AdamW(_oob_params, lr=1e-2)
+    _out_oob = mark_wall_ppo_step(
+        _oob_loc, _oob_opt, _oob_params,
+        grid=_bg_grid, mark_query=_bg_q, s_true=_bg_s,
+        rewards=torch.zeros(4, 64), v_raw=_bv3, mu_old=_bmu3, sigma_old=_bs3, old_log_prob=_blp3,
+        ppo_epochs=1, explore_beta=0.0, tight_gamma=0.0, s_weight=0.0, oob_weight=1.0,
+        frozen_params=[_dummy_lora],
+    )
+    assert _out_oob["oob_loss"] > 0.0
+    _mu3_after_mean = sum(x + y for x, y in _out_oob["mu_after_list"]) / 8.0
+    assert _mu3_after_mean < float(_bmu3.mean().item())
+
+    # 5) Pure-RL winner_cell_ce breaks a saturated softmax lock on distant cells
+    # without touching v_std_head
+    _wce_loc = Localizer(
+        hidden_size=16, dim=8, refine_layers=1, heads=2, mlp_dim=16,
+        v_std_hidden_dim=12,
+    )
+    with torch.no_grad():
+        for _p in _wce_loc.parameters():
+            _p.zero_()
+        # Lock head 1 onto top-right cell 15 (x=0.96875, y=0.96875) with saturated softmax
+        _wce_loc.in_proj.weight[0, 16] = 20.0
+        _wce_loc.in_proj.weight[0, 17] = 20.0
+        _wce_loc.q_proj.bias[8] = 20.0
+        _wc0, _wlog0, _wsig0 = _wce_loc.forward_dist(_bg_grid, _bg_q)
+        _wmu0 = _wc0[:, 0, 2:4].clone()
+        _ws0 = _wsig0[:, 0, :].clone()
+        # Winners land in bottom-left cell (0.05, 0.05) -> cell index 15*16 + 0 = 240
+        _w_win_pt = torch.tensor([0.05, 0.05]).view(1, 1, 2).expand(4, 16, 2)
+        _w_los_pt = torch.tensor([0.95, 0.95]).view(1, 1, 2).expand(4, 48, 2)
+        _wv = torch.cat((_w_win_pt, _w_los_pt), dim=1)
+        _wr = torch.cat((torch.ones(4, 16), torch.zeros(4, 48)), dim=1)
+        _wlp = v_log_prob(_wv, _wmu0.unsqueeze(1).expand(4, 64, 2), _ws0.unsqueeze(1).expand(4, 64, 1))
+        _target_cell = 240
+        _logp_before = float(
+            torch.nn.functional.log_softmax(_wlog0[:, 0, 1, :], dim=-1)[:, _target_cell].mean().item()
+        )
+        _wce_std_before = [
+            p.detach().clone() for n, p in _wce_loc.named_parameters() if n.startswith("v_std_head.")
+        ]
+    _wce_params = list(_wce_loc.parameters())
+    _wce_opt = torch.optim.AdamW(_wce_params, lr=5e-2)
+    _out_wce = mark_wall_ppo_step(
+        _wce_loc, _wce_opt, _wce_params,
+        grid=_bg_grid, mark_query=_bg_q, s_true=_bg_s,
+        rewards=_wr, v_raw=_wv, mu_old=_wmu0, sigma_old=_ws0, old_log_prob=_wlp,
+        ppo_epochs=1, explore_beta=0.0, tight_gamma=0.0, s_weight=0.0,
+        oob_weight=0.0, winner_ce_weight=0.5, frozen_params=[_dummy_lora],
+    )
+    assert _out_wce["winner_ce_loss"] > 0.0
+    with torch.no_grad():
+        _, _wlog1, _ = _wce_loc.forward_dist(_bg_grid, _bg_q)
+        _logp_after = float(
+            torch.nn.functional.log_softmax(_wlog1[:, 0, 1, :], dim=-1)[:, _target_cell].mean().item()
+        )
+    assert _logp_after > _logp_before, (_logp_before, _logp_after)
+    for _p0, (_, _p1) in zip(
+        _wce_std_before,
+        [(n, p) for n, p in _wce_loc.named_parameters() if n.startswith("v_std_head.")],
+    ):
+        assert torch.equal(_p0, _p1.detach()), "winner_ce_loss leaked grad into v_std_head"
+
+    # Family weights: G=0, H=0.80, A..F proportional; step_mix preserves exact board share
+    _dm = default_mix()
+    assert _dm["G"] == 0.0 and _dm["H"] == 0.80
+    assert abs(sum(_dm.values()) - 1.0) < 1e-9
+    assert _dm["A"] == 0.04 and _dm["B"] == 0.04 and _dm["C"] == 0.04
+    assert _dm["D"] == 0.03 and _dm["E"] == 0.03 and _dm["F"] == 0.02
+    _sm = compute_step_mix(_dm, 8)
+    _exp_h = _sm["H"] * 8.0
+    _exp_other = sum(v for k, v in _sm.items() if k != "H")
+    assert abs(_exp_h / (_exp_h + _exp_other) - 0.80) < 1e-9
+    _pm = parse_mix(None)
+    assert "G" not in _pm and abs(_pm["H"] - 0.80) < 1e-9
+    _pm_sub = parse_mix("H=0.7,C=0.3,A=0,B=0,D=0,E=0,F=0")
+    assert set(_pm_sub) == {"C", "H"} and abs(_pm_sub["H"] - 0.7) < 1e-9
+    _sm_sub = compute_step_mix(_pm_sub, 8)
+    _exp_h_sub = _sm_sub["H"] * 8.0
+    assert abs(_exp_h_sub / (_exp_h_sub + _sm_sub["C"]) - 0.7) < 1e-9
+    _wt_src = (_root / "neural_net" / "s2_weekend_train.py").read_text()
+    assert "adapter_dir=gemma" in _wt_src
+    checks += 1
+
     return (
         f"{checks} unit groups passed (ratings, rewards, noise, tripwire, "
         "source, batching, scrambler, questions, stack-eq, vram-split, "
@@ -2741,7 +3316,8 @@ def t1_pure() -> str:
         "multi-gold datagen flag, openings, end-game parse, prompt "
         "composition, openings backfill, leak scrubber, core-tip seed, "
         "step estimate, cosine floor, nams retrieval off, "
-        "openings reconcile, lcb v6 compare)"
+        "openings reconcile, lcb v6 compare, sports-learning mark, "
+        "family H mark-wall RL)"
     )
 
 

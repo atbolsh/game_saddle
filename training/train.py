@@ -987,11 +987,24 @@ def _assert_modules_float(model: Any, module_names: list[str]) -> None:
         )
 
 
-def build_model(spec: Any, cfg: TrainConfig, hf_token: str | None):
-    """Load the 4-bit base, prepare for k-bit training, wrap in LoRA."""
+def build_model(
+    spec: Any,
+    cfg: TrainConfig,
+    hf_token: str | None,
+    *,
+    adapter_dir: Path | str | None = None,
+    is_trainable: bool = True,
+):
+    """Load the 4-bit base, prepare for k-bit training, wrap in LoRA.
+
+    When ``adapter_dir`` is given, the PEFT adapter is loaded directly via
+    ``PeftModel.from_pretrained`` so the checkpoint's own ``adapter_config.json``
+    (including custom ``r``, ``rank_pattern``, ``alpha_pattern``, and
+    ``modules_to_save``) is honored instead of ``cfg.lora_r``.
+    """
     import torch
     from transformers import AutoModelForMultimodalLM, AutoProcessor, BitsAndBytesConfig
-    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+    from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
 
     if spec.min_transformers is not None:
         import transformers
@@ -1043,19 +1056,34 @@ def build_model(spec: Any, cfg: TrainConfig, hf_token: str | None):
         model, use_gradient_checkpointing=True
     )
 
-    targets = discover_lora_targets(model)
-    projector = resolve_projector_modules(model, cfg.projector_module)
-    _assert_modules_float(model, projector)
-    lora = LoraConfig(
-        r=cfg.lora_r,
-        lora_alpha=cfg.lora_alpha,
-        lora_dropout=cfg.lora_dropout,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=targets,
-        modules_to_save=projector or None,
-    )
-    model = get_peft_model(model, lora)
+    if adapter_dir is not None:
+        adapter_path = Path(adapter_dir)
+        if not (adapter_path / "adapter_config.json").is_file():
+            raise FileNotFoundError(
+                f"build_model: no adapter_config.json under {adapter_path}"
+            )
+        model = PeftModel.from_pretrained(
+            model, str(adapter_path), is_trainable=is_trainable,
+        )
+        peft_cfg = model.peft_config.get("default")
+        raw_targets = getattr(peft_cfg, "target_modules", None) or []
+        targets = [raw_targets] if isinstance(raw_targets, str) else list(raw_targets)
+        raw_proj = getattr(peft_cfg, "modules_to_save", None) or []
+        projector = [raw_proj] if isinstance(raw_proj, str) else list(raw_proj)
+    else:
+        targets = discover_lora_targets(model)
+        projector = resolve_projector_modules(model, cfg.projector_module)
+        _assert_modules_float(model, projector)
+        lora = LoraConfig(
+            r=cfg.lora_r,
+            lora_alpha=cfg.lora_alpha,
+            lora_dropout=cfg.lora_dropout,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=targets,
+            modules_to_save=projector or None,
+        )
+        model = get_peft_model(model, lora)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
     logger.info(

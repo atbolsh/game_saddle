@@ -183,6 +183,7 @@ def _self_check(dest: Path) -> None:
 
     from neural_net.coord_embed import CoordEmbedder
     from neural_net.localizer import Localizer
+    from neural_net.s2 import load_localizer_state
 
     loc_path = dest / "localizer.pt"
     if loc_path.is_file():
@@ -194,7 +195,7 @@ def _self_check(dest: Path) -> None:
             heads=int(blob["heads"]),
             mlp_dim=int(blob["mlp_dim"]),
         )
-        module.load_state_dict(blob["state_dict"], strict=True)
+        load_localizer_state(module, blob["state_dict"], path=str(loc_path))
     embed_path = dest / "coord_embed.pt"
     if embed_path.is_file():
         blob = torch.load(embed_path, map_location="cpu", weights_only=True)

@@ -433,6 +433,23 @@ protocol is `python -m training.selftest <t0..t11|all>` — ordered stages
 printing `TEST <id> PASS/FAIL` lines; see
 [training/TO_TEST.md](training/TO_TEST.md).
 
+**Guided per-task Localizer RL (`[MARK]` / Family H, 2026-12).** A
+reusable, Localizer-only on-policy RL harness lives in
+`neural_net/mark_wall.py` and `neural_net/s2_weekend_train.py`
+(`--freeze-lora`, `Localizer.forward_dist` with smooth bounded `tanh`
+offsets and `sigmoid` `v_std` in `(1e-3, 0.25)`), paired with the
+interactive `[MARK]` visual-feedback dot (`neural_net/loop.py`,
+`neural_net/render.py`) and one-interior-wall `WALL` toggle in
+`notebooks/play.ipynb`. As a proof-of-concept on blocked-wall waypoint
+selection (100% pure binary `{0, 1}` visibility reward on `M=8` × `K=64`
+policy draws, `sigma_old`-scaled PPO/GRPO + pure-RL `winner_cell_ce` into
+`cell_logits` + decoupled two-sided `sigma` controller, `H = 0.80`),
+`mark_wall_v3` climbed from `12.5%` -> **`78.1%`** held-out `mu_win`
+(`25/32` identical boards) and `9.3%` -> **`49.3%`** individual draw win
+rate with emergent per-board `sigma` calibration (`0.110` on wins vs
+`0.176` on misses) and no degradation on the other S2 tasks. See
+`s1_s2_design_notes/sports-learning.md` and `FUTURE_GOALS.md` goal 16.
+
 **External replay datasets** live in `data_external/` (git-ignored;
 `scripts/setup_env.sh` creates it and runs
 `python -m training.download_external`, which materializes every enabled
@@ -548,6 +565,8 @@ training/
   TRAINING_EXTRA_DATASETS.md# replay mixing vs. forgetting; the early-warning suite
   TRAINING_TRACE_EXTRAS.md  # planted-error data; prompt internalization
   TO_TEST.md         # remote-box verification checklist for the current stage
+neural_net/          # S1 motor net + S2 Localizer/CoordEmbedder + weekend trainer & Family H RL (mark_wall.py)
+s1_s2_design_notes/  # S1/S2 architecture and sports-learning RL design notes
 weights/             # trained adapter checkpoints, weights/<architecture>/<name>/ (git-ignored)
 data_external/       # materialized replay datasets + probes (git-ignored; setup_env.sh)
 data_game/           # generated self-eval game traces + frames (git-ignored; setup_env.sh)
