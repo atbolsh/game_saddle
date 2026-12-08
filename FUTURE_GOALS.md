@@ -48,6 +48,11 @@ only interior walls (and an engine-native walk-out terminal) remain.
 walking out an opening, and `[END_GAME]` when the room is sealed and
 empty. **2026-08-25:** training datagen uses that factory (`--multi-gold`);
 weekend smoke stays sealed one-gold. See goal 10.
+**2026-12-08:** `agent/game_io.py` (`num_extra_walls`, rotated-wall
+`boundary_openings`) and `notebooks/play.ipynb` (`WALL` toggle) now support
+one interior wall, and Family H (`neural_net/mark_wall.py`) trains
+Localizer `[MARK]` waypoints around a blocking interior wall via pure RL
+(see goal 16).
 
 ## 3. Audio and video modalities of Gemma 4 — *Exploring*
 
@@ -211,6 +216,12 @@ Cost: K× the datagen per position and a harness rework (the dispatcher
 already batches, but the trace format assumes one reply per round).
 Prerequisite: a reward cheaper than the full analyst call per sample, or
 K analyst calls accepted as the price.
+
+**2026-12-08 note:** On-policy group RL (PPO/GRPO + pure-RL winner CE over
+`M=8` × `K=64` draws) is now proven on the **Localizer** coordinate head
+with a frozen trunk (`neural_net/mark_wall.py`, `mark_wall_v3` reaching
+`78.1%` held-out win rate; see goal 16). Full trunk-level text-reply GRPO
+remains not started.
 
 ## 8. NAMS entity-extraction pollution — *Done* (2026-08-25)
 
@@ -681,3 +692,56 @@ conditional on its prompt, and a prompt-dependence gate that stops an
 edit when it starts overwriting the other roles. "Do not assume the same
 weights that fail at play will write a good recipe for the failure" is
 now observed, not predicted.
+
+## 16. Guided per-task Localizer RL ("sports learning") — *In progress*
+
+**2026-12-08 proof-of-concept succeeded (`mark_wall_v3`).** Rather than
+fine-tuning the Gemma trunk (which risks Goal 15 role bleed), keep the
+trunk and `CoordEmbedder` frozen (`--freeze-lora`) and train only the
+11M-param `Localizer` on-policy via its stochastic `v` head
+(`Localizer.forward_dist` -> `(coords, cell_logits, v_std)`) and `[MARK]`
+visual-feedback tool (`neural_net/mark_wall.py`, `neural_net/loop.py`,
+`neural_net/s2_weekend_train.py`, design in
+`s1_s2_design_notes/sports-learning.md`).
+
+* **Task & result (`mark_wall_v3`, 9.75 h, 6,931 steps, 20,232 unique
+  blocked-wall boards, 100% pure binary `{0, 1}` visibility reward for
+  `v`):** held-out `H_mu_win` rose **`12.5% -> 78.1%`** (`4/32 -> 25/32`
+  on identical blocked boards), individual `K=64` draw `H_sample_win_rate`
+  rose **`9.3% -> 49.3%`**, and all-0 boards dropped `32.6% -> 6.6%`.
+* **Emergent per-board exploration calibration:** `v_std` tightened from
+  `0.194 -> 0.116` overall (`p10 = 0.023` on confident boards vs
+  `p90 = 0.201` on uncertain boards; final 2,000 train boards: `0.110` on
+  wins vs `0.176` on misses).
+* **No degradation on other tasks:** mid-run dips on `C`/`D`/`E`/`s`
+  recovered during cosine decay (`C_v_hit_0.05`: `33.3% -> 41.7%`,
+  `D_v_rms`: `0.053 -> 0.045`, `H_s_rms`: `0.008 -> 0.009`), and
+  frozen-LoRA `F_ce` (`0.3602`) and `gsm8k_exact` (`65.6%`) stayed
+  bit-identical.
+
+**Reusable mechanics verified across `v1 -> v2 -> v3` (keep when reusing
+this harness on new tasks):**
+
+1. **Bounded `tanh` offsets (`MAX_COORD_OFFSET = 0.25`):** keeps
+   `Localizer` outputs inside `[-0.22, 1.22]` so RL can never trip
+   `CoordEmbedder.featurize`'s `[-1.0, 2.0]` guard (`v1` crashed at
+   `-1.063`) and stops `offset[1].bias` from overriding `16×16` attention.
+2. **Smooth `sigmoid` `v_std` in `(1e-3, 0.25)` + decoupled two-sided
+   `L_sigma`:** detaching `sig_cur` inside `v_log_prob` and replacing hard
+   `.clamp()` + one-sided `ReLU` with a two-sided quadratic toward
+   `sigma_explore = 0.20` (on misses) and `sigma_tight = 0.02` (on wins)
+   prevents ceiling lock-in (`v1` pinned at `0.50`, where off-board draws
+   erased oracle advantage to `+0.7%`).
+3. **Pure-RL `winner_cell_ce` + `sigma_old` PG scaling + `M=8` on-policy
+   minibatching (`H = 0.80`):** feeding the policy's own binary winning
+   draws (`R_k == 1`) into `cell_logits[:, 0, 1, :]` (RWR/CEM) bypasses
+   the `p_j ~ 1e-4` softmax-expectation Jacobian bottleneck that kept `v2`
+   mode-collapsed to a static dot; `M=8` × `K=64` with `compute_step_mix`
+   preserves exact board share and accurate cosine horizons.
+
+**Remaining work (reusing the same `mark_wall.py` loop):** swap the
+geometric scorer for Stage 1 prompt-cued `showtime`/`experimenting` std
+control, Stage 2 trunk-scored `[MARK]` RL, Stage 3 multi-turn critique ->
+re-`[MARK]` -> `[MOVE]`, and Stage 4 S1-in-the-loop motor optimization
+(`s1_s2_design_notes/sports-learning.md`).
+
